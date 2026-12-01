@@ -14,6 +14,7 @@ enum PresenceState {
 
 struct PresenceDevice {
     bool enabled;
+    bool isGateway;
     char name[32];
     char mac[18];
     char welcomeFile[256];

@@ -19,6 +19,7 @@
 
 static PresenceConfig currentConfig;
 static unsigned long lastScanTime = 0;
+static unsigned long lastSubnetSweepTime = 0;
 static bool bleInitialized = false;
 static SemaphoreHandle_t presenceMutex = NULL;
 
@@ -106,6 +107,9 @@ static void savePresenceConfigInternal() {
 
         snprintf(key, sizeof(key), "d%u_file", i);
         prefs.putString(key, currentConfig.devices[i].welcomeFile);
+
+        snprintf(key, sizeof(key), "d%u_gw", i);
+        prefs.putBool(key, currentConfig.devices[i].isGateway);
     }
     prefs.end();
 }
@@ -150,8 +154,14 @@ static void loadPresenceConfig() {
             String dFile = prefs.getString(key, "/Azan/welcome.mp3");
             strncpy(currentConfig.devices[i].welcomeFile, dFile.c_str(), sizeof(currentConfig.devices[i].welcomeFile) - 1);
 
+            snprintf(key, sizeof(key), "d%u_gw", i);
+            currentConfig.devices[i].isGateway = prefs.getBool(key, false);
+
             currentConfig.devices[i].state = PRESENCE_PRESENT; // Prevent immediate boot trigger
-            currentConfig.devices[i].lastTriggerTime = millis();
+            unsigned long bootNow = millis();
+            currentConfig.devices[i].lastSeenTime = (bootNow > 0) ? bootNow : 1;
+            currentConfig.devices[i].lastTriggerTime = 0;
+            currentConfig.devices[i].awaySinceTime = 0;
             currentConfig.devices[i].lastRssi = -100;
         }
         prefs.end();
@@ -168,11 +178,15 @@ static void loadPresenceConfig() {
         if (legacyMac.length() >= 11) {
             currentConfig.deviceCount = 1;
             currentConfig.devices[0].enabled = true;
+            currentConfig.devices[0].isGateway = false;
             strncpy(currentConfig.devices[0].name, legacyName.c_str(), sizeof(currentConfig.devices[0].name) - 1);
             strncpy(currentConfig.devices[0].mac, legacyMac.c_str(), sizeof(currentConfig.devices[0].mac) - 1);
             strncpy(currentConfig.devices[0].welcomeFile, legacyFile.c_str(), sizeof(currentConfig.devices[0].welcomeFile) - 1);
             currentConfig.devices[0].state = PRESENCE_PRESENT;
-            currentConfig.devices[0].lastTriggerTime = millis();
+            unsigned long bootNow = millis();
+            currentConfig.devices[0].lastSeenTime = (bootNow > 0) ? bootNow : 1;
+            currentConfig.devices[0].lastTriggerTime = 0;
+            currentConfig.devices[0].awaySinceTime = 0;
             currentConfig.devices[0].lastRssi = -100;
 
             savePresenceConfigInternal();
@@ -188,7 +202,8 @@ void initPresenceManager() {
     if (bleScanMutex == NULL) bleScanMutex = xSemaphoreCreateMutex();
     lockPresence();
     loadPresenceConfig();
-    lastScanTime = millis() + 20000; // 20s grace period after boot
+    lastScanTime = 0;
+    lastSubnetSweepTime = 0;
     unlockPresence();
 }
 
@@ -243,6 +258,10 @@ bool addOrUpdatePresenceDevice(int id, const char* name, const char* mac, const 
 
     String sMac = String(mac);
     sMac.toLowerCase();
+    if (strcasecmp(dev.mac, sMac.c_str()) != 0) {
+        dev.isGateway = false;
+        dev.lastIp[0] = '\0';
+    }
     strncpy(dev.mac, sMac.c_str(), sizeof(dev.mac) - 1);
     dev.mac[sizeof(dev.mac) - 1] = '\0';
 
@@ -392,6 +411,7 @@ String getPresenceStatusJson() {
         d["lastTriggerMs"] = dev.lastTriggerTime > 0 ? (now - dev.lastTriggerTime) : 0;
         d["lastRssi"] = dev.lastRssi;
         d["lastIp"] = dev.lastIp;
+        d["isGateway"] = dev.isGateway;
     }
 
     // Legacy fields
@@ -724,12 +744,17 @@ void testPlayWelcome(const char* file, uint8_t volume) {
     }
 }
 
-// Single-pass Wi-Fi Presence matching across ALL devices
-static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags) {
-    for (uint8_t i = 0; i < cfg.deviceCount; i++) matchedFlags[i] = false;
+// Single-pass Wi-Fi Presence matching across ALL devices with active ARP refresh, BSSID match, and smart subnet sweep
+static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8_t* gatewayHintFlags, char resolvedIps[MAX_PRESENCE_DEVICES][16], unsigned long now) {
+    for (uint8_t i = 0; i < cfg.deviceCount; i++) {
+        matchedFlags[i] = false;
+        gatewayHintFlags[i] = -1; // -1 = unchanged, 0 = LAN/AP client, 1 = Gateway/Hotspot
+        strncpy(resolvedIps[i], cfg.devices[i].lastIp, 15);
+        resolvedIps[i][15] = '\0';
+    }
     if (cfg.deviceCount == 0) return;
 
-    // 1. SoftAP station list
+    // 1. SoftAP station list (works even when STA is disconnected)
     if (WiFi.getMode() & WIFI_MODE_AP) {
         wifi_sta_list_t staList;
         if (esp_wifi_ap_get_sta_list(&staList) == ESP_OK) {
@@ -741,6 +766,7 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags) {
                 for (uint8_t d = 0; d < cfg.deviceCount; d++) {
                     if (cfg.devices[d].enabled && strcasecmp(cfg.devices[d].mac, mBuf) == 0) {
                         matchedFlags[d] = true;
+                        gatewayHintFlags[d] = 0;
                     }
                 }
             }
@@ -749,14 +775,64 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags) {
 
     if (WiFi.status() != WL_CONNECTED) return;
 
-    // 2. Gateway match (e.g. phone is hotspot gateway)
+    IPAddress myIp = WiFi.localIP();
     IPAddress gw = WiFi.gatewayIP();
-    if (gw != IPAddress(0,0,0,0)) {
+    String gwStr = (gw != IPAddress(0,0,0,0)) ? gw.toString() : "";
+
+    // 2. Direct AP BSSID check (instant, zero-ARP detection when connected to phone's Wi-Fi hotspot)
+    const uint8_t* bssid = WiFi.BSSID();
+    if (bssid != nullptr) {
+        char bssidBuf[18];
+        snprintf(bssidBuf, sizeof(bssidBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                 bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
+        for (uint8_t d = 0; d < cfg.deviceCount; d++) {
+            if (cfg.devices[d].enabled && strcasecmp(cfg.devices[d].mac, bssidBuf) == 0) {
+                matchedFlags[d] = true;
+                gatewayHintFlags[d] = 1;
+                if (gwStr.length() > 0) {
+                    strncpy(resolvedIps[d], gwStr.c_str(), 15);
+                    resolvedIps[d][15] = '\0';
+                }
+            }
+        }
+    }
+
+    // Check if all enabled devices are already matched
+    bool anyUnmatched = false;
+    for (uint8_t d = 0; d < cfg.deviceCount; d++) {
+        if (cfg.devices[d].enabled && !matchedFlags[d]) {
+            anyUnmatched = true;
+            break;
+        }
+    }
+    if (!anyUnmatched) return;
+
+    // 3. Gateway ARP check with ACTIVE refresh (prevents 5-minute lwIP ARP_MAXAGE eviction!)
+    if (gw != IPAddress(0,0,0,0) && netif_default != nullptr) {
         ip4_addr_t gw4;
         gw4.addr = (uint32_t)gw;
         struct eth_addr *eth_ret = nullptr;
         const ip4_addr_t *ip_ret = nullptr;
-        if (etharp_find_addr(netif_default, &gw4, &eth_ret, &ip_ret) >= 0 && eth_ret != nullptr) {
+
+        bool gwFound = (etharp_find_addr(netif_default, &gw4, &eth_ret, &ip_ret) >= 0 && eth_ret != nullptr);
+        if (!gwFound) {
+            etharp_request(netif_default, &gw4);
+            WiFiUDP udp;
+            if (udp.begin(0)) {
+                udp.beginPacket(gw, 9);
+                udp.write(0);
+                udp.endPacket();
+                udp.stop();
+            }
+            for (int w = 0; w < 4 && !gwFound; w++) {
+                vTaskDelay(pdMS_TO_TICKS(40));
+                eth_ret = nullptr;
+                ip_ret = nullptr;
+                gwFound = (etharp_find_addr(netif_default, &gw4, &eth_ret, &ip_ret) >= 0 && eth_ret != nullptr);
+            }
+        }
+
+        if (gwFound && eth_ret != nullptr) {
             char mBuf[18];
             snprintf(mBuf, sizeof(mBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
                      eth_ret->addr[0], eth_ret->addr[1], eth_ret->addr[2],
@@ -764,13 +840,15 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags) {
             for (uint8_t d = 0; d < cfg.deviceCount; d++) {
                 if (cfg.devices[d].enabled && strcasecmp(cfg.devices[d].mac, mBuf) == 0) {
                     matchedFlags[d] = true;
-                    strncpy(cfg.devices[d].lastIp, gw.toString().c_str(), sizeof(cfg.devices[d].lastIp) - 1);
+                    gatewayHintFlags[d] = 1;
+                    strncpy(resolvedIps[d], gwStr.c_str(), 15);
+                    resolvedIps[d][15] = '\0';
                 }
             }
         }
     }
 
-    // 3. Scan current lwIP ARP table
+    // 4. Scan current lwIP ARP table for remaining unmatched devices
     for (size_t slot = 0; slot < ARP_TABLE_SIZE; slot++) {
         ip4_addr_t *entryIp = nullptr;
         struct netif *entryNif = nullptr;
@@ -781,45 +859,143 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags) {
                      entryEth->addr[0], entryEth->addr[1], entryEth->addr[2],
                      entryEth->addr[3], entryEth->addr[4], entryEth->addr[5]);
             for (uint8_t d = 0; d < cfg.deviceCount; d++) {
-                if (cfg.devices[d].enabled && strcasecmp(cfg.devices[d].mac, mBuf) == 0) {
+                if (cfg.devices[d].enabled && !matchedFlags[d] && strcasecmp(cfg.devices[d].mac, mBuf) == 0) {
                     matchedFlags[d] = true;
                     char ipBuf[16];
                     snprintf(ipBuf, sizeof(ipBuf), "%d.%d.%d.%d",
                              ip4_addr1(entryIp), ip4_addr2(entryIp), ip4_addr3(entryIp), ip4_addr4(entryIp));
-                    strncpy(cfg.devices[d].lastIp, ipBuf, sizeof(cfg.devices[d].lastIp) - 1);
+                    strncpy(resolvedIps[d], ipBuf, 15);
+                    resolvedIps[d][15] = '\0';
+                    IPAddress foundIp(ip4_addr1(entryIp), ip4_addr2(entryIp), ip4_addr3(entryIp), ip4_addr4(entryIp));
+                    gatewayHintFlags[d] = (foundIp == gw) ? 1 : 0;
                 }
             }
         }
     }
 
-    // 4. For any device that was NOT found in ARP cache but has a known IP, send ping to wake cache
-    for (uint8_t d = 0; d < cfg.deviceCount; d++) {
-        if (cfg.devices[d].enabled && !matchedFlags[d] && strlen(cfg.devices[d].lastIp) > 0) {
-            IPAddress tip;
-            if (tip.fromString(cfg.devices[d].lastIp)) {
-                ip4_addr_t tip4;
-                tip4.addr = (uint32_t)tip;
-                etharp_request(netif_default, &tip4);
-
-                WiFiUDP udp;
-                udp.begin(0);
-                udp.beginPacket(tip, 9);
-                udp.write(0);
-                udp.endPacket();
-                udp.stop();
-
-                struct eth_addr *eth_ret = nullptr;
-                const ip4_addr_t *ip_ret = nullptr;
-                if (etharp_find_addr(netif_default, &tip4, &eth_ret, &ip_ret) >= 0 && eth_ret != nullptr) {
-                    char mBuf[18];
-                    snprintf(mBuf, sizeof(mBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
-                             eth_ret->addr[0], eth_ret->addr[1], eth_ret->addr[2],
-                             eth_ret->addr[3], eth_ret->addr[4], eth_ret->addr[5]);
-                    if (strcasecmp(cfg.devices[d].mac, mBuf) == 0) {
-                        matchedFlags[d] = true;
+    // 5. Active ARP/UDP probe for unmatched devices that have a known lastIp (with reply wait)
+    bool anyProbed = false;
+    if (netif_default != nullptr) {
+        WiFiUDP udp;
+        bool udpOpened = false;
+        for (uint8_t d = 0; d < cfg.deviceCount; d++) {
+            if (cfg.devices[d].enabled && !matchedFlags[d] && strlen(resolvedIps[d]) > 0) {
+                IPAddress tip;
+                if (tip.fromString(resolvedIps[d]) && tip != IPAddress(0,0,0,0) && tip != myIp) {
+                    ip4_addr_t tip4;
+                    tip4.addr = (uint32_t)tip;
+                    etharp_request(netif_default, &tip4);
+                    if (!udpOpened) udpOpened = udp.begin(0);
+                    if (udpOpened) {
+                        udp.beginPacket(tip, 9);
+                        udp.write(0);
+                        udp.endPacket();
                     }
+                    anyProbed = true;
                 }
             }
+        }
+        if (udpOpened) udp.stop();
+
+        if (anyProbed) {
+            for (int w = 0; w < 4; w++) {
+                vTaskDelay(pdMS_TO_TICKS(50));
+                bool allResolved = true;
+                for (uint8_t d = 0; d < cfg.deviceCount; d++) {
+                    if (cfg.devices[d].enabled && !matchedFlags[d] && strlen(resolvedIps[d]) > 0) {
+                        IPAddress tip;
+                        if (tip.fromString(resolvedIps[d])) {
+                            ip4_addr_t tip4;
+                            tip4.addr = (uint32_t)tip;
+                            struct eth_addr *eth_ret = nullptr;
+                            const ip4_addr_t *ip_ret = nullptr;
+                            if (etharp_find_addr(netif_default, &tip4, &eth_ret, &ip_ret) >= 0 && eth_ret != nullptr) {
+                                char mBuf[18];
+                                snprintf(mBuf, sizeof(mBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                                         eth_ret->addr[0], eth_ret->addr[1], eth_ret->addr[2],
+                                         eth_ret->addr[3], eth_ret->addr[4], eth_ret->addr[5]);
+                                if (strcasecmp(cfg.devices[d].mac, mBuf) == 0) {
+                                    matchedFlags[d] = true;
+                                    gatewayHintFlags[d] = (tip == gw) ? 1 : 0;
+                                } else {
+                                    // IP was reassigned to a different MAC via DHCP; clear stale lastIp
+                                    resolvedIps[d][0] = '\0';
+                                }
+                            } else {
+                                allResolved = false;
+                            }
+                        }
+                    }
+                }
+                if (allResolved) break;
+            }
+        }
+    }
+
+    // 6. Lightweight rate-limited subnet ARP sweep for unmatched NON-gateway LAN devices
+    //    (discovers new DHCP IPs on home routers when lastIp is empty or stale)
+    bool needSweep = false;
+    for (uint8_t d = 0; d < cfg.deviceCount; d++) {
+        if (cfg.devices[d].enabled && !matchedFlags[d] && !cfg.devices[d].isGateway) {
+            bool noIp = (strlen(resolvedIps[d]) == 0);
+            bool isAway = (cfg.devices[d].state == PRESENCE_AWAY);
+            bool missingAWhile = (cfg.devices[d].lastSeenTime > 0 && (now - cfg.devices[d].lastSeenTime >= 60000UL));
+            if (noIp || isAway || missingAWhile) {
+                needSweep = true;
+                break;
+            }
+        }
+    }
+
+    if (needSweep && myIp != IPAddress(0,0,0,0) && (lastSubnetSweepTime == 0 || (now - lastSubnetSweepTime >= 45000UL))) {
+        lastSubnetSweepTime = now;
+        WiFiUDP udp;
+        if (udp.begin(0)) {
+            for (int i = 1; i <= 254; i += 16) {
+                if (audioManager.getState() != AUDIO_IDLE || WiFi.status() != WL_CONNECTED) break;
+                int endBatch = (i + 15 <= 254) ? (i + 15) : 254;
+                for (int h = i; h <= endBatch; h++) {
+                    IPAddress pingIp(myIp[0], myIp[1], myIp[2], h);
+                    if (pingIp == myIp) continue;
+                    udp.beginPacket(pingIp, 9);
+                    udp.write(0);
+                    udp.endPacket();
+                }
+                vTaskDelay(pdMS_TO_TICKS(25));
+
+                bool stillMissing = false;
+                for (size_t slot = 0; slot < ARP_TABLE_SIZE; slot++) {
+                    ip4_addr_t *entryIp = nullptr;
+                    struct netif *entryNif = nullptr;
+                    struct eth_addr *entryEth = nullptr;
+                    if (etharp_get_entry(slot, &entryIp, &entryNif, &entryEth) == 1 && entryIp && entryEth) {
+                        char mBuf[18];
+                        snprintf(mBuf, sizeof(mBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                                 entryEth->addr[0], entryEth->addr[1], entryEth->addr[2],
+                                 entryEth->addr[3], entryEth->addr[4], entryEth->addr[5]);
+                        for (uint8_t d = 0; d < cfg.deviceCount; d++) {
+                            if (cfg.devices[d].enabled && !matchedFlags[d] && strcasecmp(cfg.devices[d].mac, mBuf) == 0) {
+                                matchedFlags[d] = true;
+                                char ipBuf[16];
+                                snprintf(ipBuf, sizeof(ipBuf), "%d.%d.%d.%d",
+                                         ip4_addr1(entryIp), ip4_addr2(entryIp), ip4_addr3(entryIp), ip4_addr4(entryIp));
+                                strncpy(resolvedIps[d], ipBuf, 15);
+                                resolvedIps[d][15] = '\0';
+                                IPAddress foundIp(ip4_addr1(entryIp), ip4_addr2(entryIp), ip4_addr3(entryIp), ip4_addr4(entryIp));
+                                gatewayHintFlags[d] = (foundIp == gw) ? 1 : 0;
+                            }
+                        }
+                    }
+                }
+                for (uint8_t d = 0; d < cfg.deviceCount; d++) {
+                    if (cfg.devices[d].enabled && !matchedFlags[d] && !cfg.devices[d].isGateway) {
+                        stillMissing = true;
+                        break;
+                    }
+                }
+                if (!stillMissing) break;
+            }
+            udp.stop();
         }
     }
 }
@@ -833,46 +1009,63 @@ void updatePresenceManager() {
         return;
     }
 
+    unsigned long now = millis();
+
+    // Proper 20-second boot grace period (no unsigned underflow)
+    if (now < 20000UL) {
+        return;
+    }
+
     // Audio protection: never run presence scans or triggers while ANY audio is playing
     if (audioManager.getState() != AUDIO_IDLE) {
         lockPresence();
-        unsigned long n = millis();
         for (uint8_t i = 0; i < currentConfig.deviceCount; i++) {
             if (currentConfig.devices[i].state == PRESENCE_PRESENT) {
-                currentConfig.devices[i].lastSeenTime = n;
+                currentConfig.devices[i].lastSeenTime = now;
             }
         }
         unlockPresence();
         return;
     }
 
-    // Wi-Fi disconnect protection
-    if ((cfg.mode == 0 || cfg.mode == 2) && WiFi.status() != WL_CONNECTED) {
-        lockPresence();
-        unsigned long n = millis();
-        for (uint8_t i = 0; i < currentConfig.deviceCount; i++) {
-            if (currentConfig.devices[i].state == PRESENCE_PRESENT) {
-                currentConfig.devices[i].lastSeenTime = n;
-            }
-        }
-        unlockPresence();
-        return;
-    }
-
-    unsigned long now = millis();
-    if (now - lastScanTime < 15000) {
+    if (lastScanTime > 0 && (now - lastScanTime < 15000UL)) {
         return;
     }
     lastScanTime = now;
 
+    bool wifiConnected = (WiFi.status() == WL_CONNECTED);
+
+    // Wi-Fi disconnect protection for non-gateway LAN devices (e.g. home router reboot):
+    // Keep non-gateway devices frozen as PRESENT while Wi-Fi is down,
+    // while allowing gateway/hotspot devices to age out normally when the hotspot leaves!
+    if ((cfg.mode == 0 || cfg.mode == 2) && !wifiConnected) {
+        lockPresence();
+        for (uint8_t i = 0; i < currentConfig.deviceCount; i++) {
+            if (currentConfig.devices[i].enabled &&
+                !currentConfig.devices[i].isGateway &&
+                currentConfig.devices[i].state == PRESENCE_PRESENT) {
+                currentConfig.devices[i].lastSeenTime = now;
+            }
+        }
+        // Refresh local snapshot after updating non-gateway lastSeenTime
+        cfg = currentConfig;
+        unlockPresence();
+    }
+
     bool wifiMatched[MAX_PRESENCE_DEVICES] = {false};
+    int8_t gatewayHint[MAX_PRESENCE_DEVICES];
+    char resolvedIps[MAX_PRESENCE_DEVICES][16];
     bool bleMatched[MAX_PRESENCE_DEVICES] = {false};
     int devRssi[MAX_PRESENCE_DEVICES];
-    for (uint8_t i = 0; i < MAX_PRESENCE_DEVICES; i++) devRssi[i] = -100;
+    for (uint8_t i = 0; i < MAX_PRESENCE_DEVICES; i++) {
+        gatewayHint[i] = -1;
+        resolvedIps[i][0] = '\0';
+        devRssi[i] = -100;
+    }
 
     // 1. Wi-Fi check (single pass across all devices)
     if (cfg.mode == 0 || cfg.mode == 2) {
-        checkWifiPresenceMulti(cfg, wifiMatched);
+        checkWifiPresenceMulti(cfg, wifiMatched, gatewayHint, resolvedIps, now);
     }
 
     // 2. BLE check (single pass across all devices)
@@ -889,7 +1082,7 @@ void updatePresenceManager() {
         }
     }
 
-    bool setupApOffline = (WiFi.status() != WL_CONNECTED) && (WiFi.getMode() & WIFI_MODE_AP);
+    bool setupApOffline = (!wifiConnected) && (WiFi.getMode() & WIFI_MODE_AP);
     if (!setupApOffline && needBle) {
         if (!bleInitialized) {
             BLEDevice::init("VivoSmart-Presence");
@@ -924,13 +1117,31 @@ void updatePresenceManager() {
         pScan->clearResults();
     }
 
-    // 3. Process each device independently
+    // 3. Process each device independently and persist discovered lastIp / isGateway
     lockPresence();
     bool welcomeTriggeredThisLoop = false;
+    bool gatewayFlagChanged = false;
+    unsigned long postScanNow = millis();
 
     for (uint8_t i = 0; i < currentConfig.deviceCount; i++) {
         PresenceDevice& dev = currentConfig.devices[i];
         if (!dev.enabled) continue;
+        if (i >= cfg.deviceCount || strcasecmp(dev.mac, cfg.devices[i].mac) != 0) continue;
+
+        // Copy back resolved IP (or cleared stale IP) to currentConfig!
+        if (cfg.mode == 0 || cfg.mode == 2) {
+            if (wifiConnected && strncmp(dev.lastIp, resolvedIps[i], sizeof(dev.lastIp)) != 0) {
+                strncpy(dev.lastIp, resolvedIps[i], sizeof(dev.lastIp) - 1);
+                dev.lastIp[sizeof(dev.lastIp) - 1] = '\0';
+            }
+            if (gatewayHint[i] >= 0) {
+                bool newGw = (gatewayHint[i] == 1);
+                if (dev.isGateway != newGw) {
+                    dev.isGateway = newGw;
+                    gatewayFlagChanged = true;
+                }
+            }
+        }
 
         bool isPresentNow = false;
         if (cfg.mode == 0) {
@@ -942,14 +1153,14 @@ void updatePresenceManager() {
         }
 
         if (isPresentNow) {
-            dev.lastSeenTime = now;
+            dev.lastSeenTime = postScanNow;
             if (devRssi[i] > -100) dev.lastRssi = devRssi[i];
 
             if (dev.state == PRESENCE_AWAY) {
                 unsigned long cooldownMs = cfg.cooldownMinutes * 60000UL;
-                bool cooldownExpired = (dev.lastTriggerTime == 0) || (now - dev.lastTriggerTime >= cooldownMs);
+                bool cooldownExpired = (dev.lastTriggerTime == 0) || (postScanNow - dev.lastTriggerTime >= cooldownMs);
                 bool inQuiet = isCurrentTimeInQuietHours(cfg);
-                bool minAwaySatisfied = (dev.awaySinceTime == 0) || (now - dev.awaySinceTime >= 180000UL); // 3 minutes away
+                bool minAwaySatisfied = (dev.awaySinceTime == 0) || (postScanNow - dev.awaySinceTime >= 180000UL); // 3 minutes away
 
                 if (cooldownExpired && !inQuiet && minAwaySatisfied && !welcomeTriggeredThisLoop) {
                     if (strlen(dev.welcomeFile) > 0) {
@@ -958,7 +1169,7 @@ void updatePresenceManager() {
                         LOG_SYS("PRESENCE", "Welcome triggered for %s (%s): %s", dev.name, dev.mac, dev.welcomeFile);
                         audioManager.setAudioDescription("ترحيب ذكي: " + String(dev.name));
                         sendPlayCommand(dev.welcomeFile, 0, 0, cfg.volume);
-                        dev.lastTriggerTime = now;
+                        dev.lastTriggerTime = postScanNow;
                         dev.state = PRESENCE_PRESENT;
                         welcomeTriggeredThisLoop = true;
                     }
@@ -967,21 +1178,29 @@ void updatePresenceManager() {
                 }
             }
         } else {
+            // Skip vacate aging if Wi-Fi is down in Wi-Fi Only mode for a non-gateway LAN device
+            if ((cfg.mode == 2) && !wifiConnected && !dev.isGateway) {
+                continue;
+            }
             // Vacate logic
             uint32_t effVacateMins = cfg.vacateMinutes;
             if ((cfg.mode == 0 || cfg.mode == 2) && effVacateMins < 5) {
                 effVacateMins = 5;
             }
             unsigned long vacateMs = effVacateMins * 60000UL;
-            if (dev.lastSeenTime > 0 && (now - dev.lastSeenTime >= vacateMs)) {
+            if (dev.lastSeenTime > 0 && (postScanNow - dev.lastSeenTime >= vacateMs)) {
                 if (dev.state != PRESENCE_AWAY) {
                     Serial.printf("[Presence] Device [%s] (%s) departed. State -> AWAY.\n", dev.name, dev.mac);
                     LOG_SYS("PRESENCE", "Device %s (%s) departed.", dev.name, dev.mac);
                     dev.state = PRESENCE_AWAY;
-                    dev.awaySinceTime = now;
+                    dev.awaySinceTime = postScanNow;
                 }
             }
         }
+    }
+
+    if (gatewayFlagChanged) {
+        savePresenceConfigInternal();
     }
     unlockPresence();
 }
