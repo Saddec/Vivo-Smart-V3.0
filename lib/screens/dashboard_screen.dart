@@ -2615,14 +2615,20 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                           const SizedBox(width: 8),
                           DropdownButton<int>(
                             dropdownColor: const Color(0xFF1C132E),
-                            value: _hijriOffset,
+                            value: _hijriOffset.clamp(-5, 5),
                             style: const TextStyle(color: Colors.white, fontSize: 13),
                             items: const [
+                              DropdownMenuItem(value: -5, child: Text('-5 أيام')),
+                              DropdownMenuItem(value: -4, child: Text('-4 أيام')),
+                              DropdownMenuItem(value: -3, child: Text('-3 أيام')),
                               DropdownMenuItem(value: -2, child: Text('-2 يوم')),
                               DropdownMenuItem(value: -1, child: Text('-1 يوم')),
                               DropdownMenuItem(value: 0, child: Text('0 (تلقائي)')),
                               DropdownMenuItem(value: 1, child: Text('+1 يوم')),
                               DropdownMenuItem(value: 2, child: Text('+2 يوم')),
+                              DropdownMenuItem(value: 3, child: Text('+3 أيام')),
+                              DropdownMenuItem(value: 4, child: Text('+4 أيام')),
+                              DropdownMenuItem(value: 5, child: Text('+5 أيام')),
                             ],
                             onChanged: (val) {
                               setPrayerState(() {
@@ -3757,12 +3763,16 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                         // Localized types
                         String typeText = 'يومي';
                         if (type == 'weekly') typeText = 'أسبوعي';
-                        if (type == 'monthly') typeText = 'شهري';
+                        if (type == 'monthly') {
+                          final dom = int.tryParse(alert['dayOfMonth']?.toString() ?? '1') ?? 1;
+                          typeText = 'شهري (يوم $dom)';
+                        }
                         if (type == 'specific') typeText = 'تاريخ محدد';
                         if (type == 'prayer_relative') {
-                          final pIdx = alert['prayerIndex'] ?? 0;
-                          final offset = (alert['offsetSeconds'] ?? 0) ~/ 60;
-                          final pName = ['الفجر', 'الظهر', 'العصر', 'المغرب', 'العشاء'][pIdx];
+                          final rawPIdx = int.tryParse(alert['prayerIndex']?.toString() ?? '0') ?? 0;
+                          final pIdx = rawPIdx.clamp(0, _prayerNames.length - 1);
+                          final offset = (int.tryParse(alert['offsetSeconds']?.toString() ?? '0') ?? 0) ~/ 60;
+                          final pName = _prayerNames[pIdx];
                           typeText = 'مرتبط بصلاة $pName (${offset >= 0 ? '+' : ''}$offset دقيقة)';
                         }
 
@@ -3830,8 +3840,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                                         if (alertDays.length == 7) {
                                           daysText = ' (يومياً)';
                                         } else if (alertDays.isNotEmpty) {
-                                          final names = alertDays.map((d) => _daysOfWeek[d]).join('، ');
-                                          daysText = ' ($names)';
+                                          final names = alertDays
+                                              .where((d) => d >= 0 && d < _daysOfWeek.length)
+                                              .map((d) => _daysOfWeek[d])
+                                              .join('، ');
+                                          daysText = names.isNotEmpty ? ' ($names)' : '';
                                         } else {
                                           daysText = type == 'weekly' ? ' (لا يوجد أيام)' : ' (يومياً)';
                                         }
@@ -4114,12 +4127,22 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     final minController = TextEditingController(text: isEdit ? alert['minute']?.toString() : '0');
     final volumeController = TextEditingController(text: isEdit ? alert['volume']?.toString() : '20');
     final durationController = TextEditingController(text: isEdit ? alert['duration']?.toString() : '0');
-    final offsetController = TextEditingController(text: isEdit ? ((alert['offsetSeconds'] ?? 0) ~/ 60).toString() : '0');
-    final dateController = TextEditingController(text: isEdit ? alert['specificDate'] : '');
+    final offsetController = TextEditingController(
+      text: isEdit ? ((int.tryParse(alert['offsetSeconds']?.toString() ?? '0') ?? 0) ~/ 60).toString() : '0',
+    );
+    final dateController = TextEditingController(text: isEdit ? (alert['specificDate']?.toString() ?? '') : '');
+    final dayOfMonthController = TextEditingController(text: isEdit ? (alert['dayOfMonth']?.toString() ?? '1') : '1');
 
-    String alertType = isEdit ? alert['type'] : 'daily';
-    int prayerIdx = isEdit ? alert['prayerIndex'] ?? 0 : 0;
-    bool gpioActive = isEdit ? alert['gpioActive'] ?? false : false;
+    final String rawAlertType = isEdit ? (alert['type']?.toString() ?? 'daily') : 'daily';
+    String alertType = const ['daily', 'weekly', 'monthly', 'specific', 'prayer_relative'].contains(rawAlertType)
+        ? rawAlertType
+        : 'daily';
+    int prayerIdx = isEdit
+        ? (int.tryParse(alert['prayerIndex']?.toString() ?? '0') ?? 0).clamp(0, 4)
+        : 0;
+    bool gpioActive = isEdit
+        ? (alert['gpioActive'] == true || alert['gpioActive'] == 1 || alert['gpioActive'] == '1')
+        : false;
     
     // Sanitize GPIO variables to prevent assertion failures on dropdown initialization
     int gpioPin = 4;
@@ -4477,6 +4500,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
+      useSafeArea: true,
       backgroundColor: const Color(0xFF1C132E),
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
       builder: (context) => StatefulBuilder(
@@ -4582,6 +4606,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                   if (alertSourceType == 0) ...[
                     if (audioFiles.isNotEmpty) ...[
                       DropdownButtonFormField<String>(
+                        isExpanded: true,
                         dropdownColor: const Color(0xFF1C132E),
                         value: _findMatchingFile(audioFiles, fileController.text),
                         style: const TextStyle(color: Colors.white),
@@ -4593,7 +4618,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                           fillColor: Colors.white.withOpacity(0.01),
                           border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
                         ),
-                        items: audioFiles.map((f) => DropdownMenuItem(value: f, child: Text(f))).toList(),
+                        items: audioFiles
+                            .map((f) => DropdownMenuItem(
+                                  value: f,
+                                  child: Text(f, overflow: TextOverflow.ellipsis, maxLines: 1),
+                                ))
+                            .toList(),
                         onChanged: (val) {
                           setSheetState(() {
                             fileController.text = val ?? '';
@@ -4916,11 +4946,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                       ),
                       items: const [
                         DropdownMenuItem(value: 0, child: Text('الفجر')),
-                        DropdownMenuItem(value: 1, child: Text('الشروق')),
-                        DropdownMenuItem(value: 2, child: Text('الظهر')),
-                        DropdownMenuItem(value: 3, child: Text('العصر')),
-                        DropdownMenuItem(value: 4, child: Text('المغرب')),
-                        DropdownMenuItem(value: 5, child: Text('العشاء')),
+                        DropdownMenuItem(value: 1, child: Text('الظهر')),
+                        DropdownMenuItem(value: 2, child: Text('العصر')),
+                        DropdownMenuItem(value: 3, child: Text('المغرب')),
+                        DropdownMenuItem(value: 4, child: Text('العشاء')),
                       ],
                       onChanged: (val) {
                         setSheetState(() {
@@ -4977,6 +5006,23 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                           ),
                         ),
                       ],
+                    ),
+                  ],
+
+                  if (alertType == 'monthly') ...[
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: dayOfMonthController,
+                      style: const TextStyle(color: Colors.white),
+                      keyboardType: TextInputType.number,
+                      decoration: InputDecoration(
+                        labelText: 'يوم الشهر (1-31)',
+                        labelStyle: GoogleFonts.cairo(color: Colors.white60, fontSize: 13),
+                        prefixIcon: const Icon(Icons.date_range, color: Color(0xFFBF5AF2)),
+                        filled: true,
+                        fillColor: Colors.white.withOpacity(0.01),
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                      ),
                     ),
                   ],
 
@@ -5311,6 +5357,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                             } else {
                               map['hour'] = int.tryParse(hourController.text) ?? 0;
                               map['minute'] = int.tryParse(minController.text) ?? 0;
+                              if (alertType == 'monthly') {
+                                map['dayOfMonth'] = (int.tryParse(dayOfMonthController.text) ?? 1).clamp(1, 31);
+                              }
                               if (alertType == 'specific') {
                                 map['specificDate'] = dateController.text.trim();
                               }
@@ -7881,11 +7930,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                     // Offset Stepper
                     Row(
                       children: [
-                        Text(
-                          'التوقيت قبل موعد أذان المغرب بـ:',
-                          style: GoogleFonts.cairo(color: const Color(0xFFADCCFF), fontSize: 13, fontWeight: FontWeight.w600),
+                        Expanded(
+                          child: Text(
+                            'التوقيت قبل موعد أذان المغرب بـ:',
+                            style: GoogleFonts.cairo(color: const Color(0xFFADCCFF), fontSize: 13, fontWeight: FontWeight.w600),
+                          ),
                         ),
-                        const Spacer(),
+                        const SizedBox(width: 8),
                         Container(
                           decoration: BoxDecoration(
                             color: Colors.black26,

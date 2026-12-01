@@ -294,14 +294,17 @@ class NotificationService {
 
       int hour = 0;
       int minute = 0;
+      bool hasValidTime = true;
 
       if (type == 'prayer_relative') {
+        hasValidTime = false;
         final pIdx = int.tryParse(alert['prayerIndex']?.toString() ?? '0') ?? 0;
         final offsetSeconds = int.tryParse(alert['offsetSeconds']?.toString() ?? '0') ?? 0;
         if (cachedPrayerMap != null) {
-          final pKeys = ['Fajr', 'Dhuhr', 'Asr', 'Maghrib', 'Isha'];
-          if (pIdx >= 0 && pIdx < pKeys.length) {
-            final pTime = cachedPrayerMap[pKeys[pIdx]]?.toString() ?? '';
+          final pKeysAr = ['الفجر', 'الظهر', 'العصر', 'المغرب', 'العشاء'];
+          final pKeysEn = ['Fajr', 'Dhuhr', 'Asr', 'Maghrib', 'Isha'];
+          if (pIdx >= 0 && pIdx < pKeysAr.length) {
+            final pTime = (cachedPrayerMap[pKeysAr[pIdx]] ?? cachedPrayerMap[pKeysEn[pIdx]])?.toString() ?? '';
             if (pTime.contains(':')) {
               final pParts = pTime.split(':');
               final pH = int.tryParse(pParts[0]) ?? 0;
@@ -313,9 +316,11 @@ class NotificationService {
               totalMin %= 1440;
               hour = totalMin ~/ 60;
               minute = totalMin % 60;
+              hasValidTime = true;
             }
           }
         }
+        if (!hasValidTime) continue;
       } else {
         if (alert['hour'] != null) {
           hour = int.tryParse(alert['hour'].toString()) ?? 0;
@@ -330,7 +335,8 @@ class NotificationService {
         }
       }
 
-      final String timeStr = ':';
+      final String timeStr =
+          '${hour.toString().padLeft(2, '0')}:${minute.toString().padLeft(2, '0')}';
 
       // Parse active days (dayOfWeek bitmask or days list)
       List<int> activeDays = [];
