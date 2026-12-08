@@ -21,6 +21,7 @@ static void unlockGpio() {
 static std::vector<InputMapping> inputMappings;
 static std::vector<OutputMapping> outputMappings;
 static std::vector<std::pair<uint8_t, unsigned long>> outputTimers;
+static bool pinOutputStates[49] = {false};
 
 // GPIO schedule storage
 static std::vector<GpioScheduleEntry> gpioSchedules;
@@ -56,6 +57,15 @@ static bool isOutputPin(uint8_t pin) {
     return false;
 }
 
+static void setGpioPinLevel(uint8_t pin, bool high) {
+    if (!isValidPin(pin)) return;
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, high ? HIGH : LOW);
+    if (pin < 49) {
+        pinOutputStates[pin] = high;
+    }
+}
+
 // ---- internal save/load ----
 static void saveGPIOMappings() {
     DynamicJsonDocument doc(4096);
@@ -71,6 +81,7 @@ static void saveGPIOMappings() {
         o["outputPin"] = in.outputPin;
         o["outputDuration"] = in.outputDurationSec;
         o["volume"] = in.volume;
+        o["outputState"] = (in.outputPin > 0 && in.outputPin < 49) ? pinOutputStates[in.outputPin] : false;
     }
     JsonArray outputs = root.createNestedArray("outputs");
     for (const auto& out : outputMappings) {
@@ -78,6 +89,7 @@ static void saveGPIOMappings() {
         o["pin"] = out.pin;
         o["alert"] = out.alertFile;
         o["duration"] = out.durationSec;
+        o["currentState"] = (out.pin < 49) ? pinOutputStates[out.pin] : false;
     }
     String json;
     serializeJson(doc, json);
@@ -131,6 +143,11 @@ static void loadGPIOMappings() {
 // ---- public functions ----
 void initGPIO() {
     lockGpio();
+    // Initialize all standard output pins cleanly to LOW
+    const uint8_t defaultOutPins[] = {4, 5, 6, 7, 15};
+    for (uint8_t p : defaultOutPins) {
+        setGpioPinLevel(p, false);
+    }
     loadGPIOMappings();
     for (auto& in : inputMappings) {
         if (isValidPin(in.pin) && isInputPin(in.pin)) {
@@ -138,19 +155,17 @@ void initGPIO() {
             in.lastState = digitalRead(in.pin);
         }
         if (isValidPin(in.outputPin)) {
-            pinMode(in.outputPin, OUTPUT);
-            digitalWrite(in.outputPin, LOW);
+            setGpioPinLevel(in.outputPin, false);
         }
     }
     for (auto& out : outputMappings) {
         if (isValidPin(out.pin)) {
-            pinMode(out.pin, OUTPUT);
-            digitalWrite(out.pin, LOW);
+            setGpioPinLevel(out.pin, false);
         }
     }
     for (auto& sched : gpioSchedules) {
         if (isValidPin(sched.pin)) {
-            pinMode(sched.pin, OUTPUT);
+            setGpioPinLevel(sched.pin, false);
         }
     }
     unlockGpio();
@@ -174,25 +189,23 @@ void checkGPIOInputs() {
             
             // 2. Output pin handling for Pulse and Toggle modes
             if (isValidPin(in.outputPin)) {
-                pinMode(in.outputPin, OUTPUT);
                 if (in.outputDurationSec > 0) { // Pulse mode
-                    digitalWrite(in.outputPin, HIGH);
+                    setGpioPinLevel(in.outputPin, true);
                     unsigned long endTime = millis() + (in.outputDurationSec * 1000UL);
                     // Add timer (ensure no duplicates for the same output pin)
                     outputTimers.erase(std::remove_if(outputTimers.begin(), outputTimers.end(),
                         [&in](const std::pair<uint8_t, unsigned long>& t) { return t.first == in.outputPin; }), outputTimers.end());
                     outputTimers.push_back({in.outputPin, endTime});
                 } else if (in.outputDurationSec == -1) { // Toggle mode
-                    bool outState = digitalRead(in.outputPin);
-                    digitalWrite(in.outputPin, !outState);
+                    bool curOut = (in.outputPin < 49) ? pinOutputStates[in.outputPin] : false;
+                    setGpioPinLevel(in.outputPin, !curOut);
                 }
             }
         }
         
         // Level active mode output handling: only write on state change so other outputs on that pin are not overwritten every tick
         if (isValidPin(in.outputPin) && in.outputDurationSec == 0 && in.lastState != cur) {
-            pinMode(in.outputPin, OUTPUT);
-            digitalWrite(in.outputPin, cur == LOW ? HIGH : LOW);
+            setGpioPinLevel(in.outputPin, cur == LOW);
         }
         
         in.lastState = cur;
@@ -217,8 +230,7 @@ void addInputMapping(const String& name, int pin, const String& file, int playDu
     m.lastState = HIGH;
     pinMode(pin, INPUT_PULLUP);
     if (outputPin != 0 && (isValidPin(outputPin) || isOutputPin(outputPin))) {
-        pinMode(outputPin, OUTPUT);
-        digitalWrite(outputPin, LOW);
+        setGpioPinLevel(outputPin, false);
     }
     inputMappings.push_back(m);
     saveGPIOMappings();
@@ -254,8 +266,7 @@ void addOutputMapping(int pin, const String& alertFile, int durationSec) {
     m.pin = pin;
     m.alertFile = alertFile;
     m.durationSec = durationSec;
-    pinMode(pin, OUTPUT);
-    digitalWrite(pin, LOW);
+    setGpioPinLevel(pin, false);
     outputMappings.push_back(m);
     saveGPIOMappings();
     unlockGpio();
@@ -276,6 +287,7 @@ String getGpioMappingsJson() {
         o["outputPin"] = in.outputPin;
         o["outputDuration"] = in.outputDurationSec;
         o["volume"] = in.volume;
+        o["outputState"] = (in.outputPin > 0 && in.outputPin < 49) ? pinOutputStates[in.outputPin] : false;
     }
     JsonArray outputs = root.createNestedArray("outputs");
     for (const auto& out : outputMappings) {
@@ -283,6 +295,7 @@ String getGpioMappingsJson() {
         o["pin"] = out.pin;
         o["alert"] = out.alertFile;
         o["duration"] = out.durationSec;
+        o["currentState"] = (out.pin < 49) ? pinOutputStates[out.pin] : false;
     }
     String json;
     serializeJson(doc, json);
@@ -294,8 +307,7 @@ void setOutputForAlert(const String& alertName, int durationSec) {
     lockGpio();
     for (auto& out : outputMappings) {
         if (out.alertFile.length() > 0 && alertName.indexOf(out.alertFile) >= 0) {
-            pinMode(out.pin, OUTPUT);
-            digitalWrite(out.pin, HIGH);
+            setGpioPinLevel(out.pin, true);
             unsigned long endTime = millis() + (durationSec > 0 ? durationSec * 1000UL : out.durationSec * 1000UL);
             uint8_t outputPin = out.pin;
             outputTimers.erase(std::remove_if(outputTimers.begin(), outputTimers.end(),
@@ -314,7 +326,7 @@ void checkOutputTimers() {
     lockGpio();
     for (auto it = outputTimers.begin(); it != outputTimers.end(); ) {
         if (millis() >= it->second) {
-            digitalWrite(it->first, LOW);
+            setGpioPinLevel(it->first, false);
             it = outputTimers.erase(it);
         } else {
             ++it;
@@ -350,11 +362,11 @@ void triggerAlertOutput(uint8_t pin, const String& mode, const String& durationM
     activeOut.currentFlashState = true;
     
     if (mode == "pulse") {
-        digitalWrite(pin, HIGH);
+        setGpioPinLevel(pin, true);
         int pulseSec = (durationSec > 0) ? durationSec : 1;
         activeOut.endTime = activeOut.startTime + (pulseSec * 1000UL);
     } else {
-        digitalWrite(pin, HIGH);
+        setGpioPinLevel(pin, true);
     }
     
     activeAlertOutputs.push_back(activeOut);
@@ -384,14 +396,14 @@ void checkActiveAlertOutputs() {
         }
         
         if (shouldTurnOff) {
-            digitalWrite(it->pin, LOW);
+            setGpioPinLevel(it->pin, false);
             Serial.printf("[GPIO] Active Alert Output pin %d deactivated\n", it->pin);
             it = activeAlertOutputs.erase(it);
         } else {
             if (it->mode == "flasher") {
                 if (nowMs - it->lastFlashToggle >= 1000) {
                     it->currentFlashState = !it->currentFlashState;
-                    digitalWrite(it->pin, it->currentFlashState ? HIGH : LOW);
+                    setGpioPinLevel(it->pin, it->currentFlashState);
                     it->lastFlashToggle = nowMs;
                 }
             }
@@ -410,7 +422,7 @@ void addGpioSchedule(const GpioScheduleEntry& entry, int index) {
         bool oldWasActive = gpioSchedules[index].wasActive;
         gpioSchedules[index] = entry;
         if (oldWasActive && isValidPin(oldPin)) {
-            digitalWrite(oldPin, LOW);
+            setGpioPinLevel(oldPin, false);
         }
     } else {
         gpioSchedules.push_back(entry);
@@ -423,7 +435,7 @@ void removeGpioSchedule(int index) {
     lockGpio();
     if (index >= 0 && index < (int)gpioSchedules.size()) {
         if (gpioSchedules[index].wasActive && isValidPin(gpioSchedules[index].pin)) {
-            digitalWrite(gpioSchedules[index].pin, LOW);
+            setGpioPinLevel(gpioSchedules[index].pin, false);
         }
         gpioSchedules.erase(gpioSchedules.begin() + index);
         saveGpioSchedules();
@@ -453,6 +465,8 @@ String getGpioSchedulesJson() {
         o["repeatCount"] = s.repeatCount;
         o["volume"] = s.volume;
         o["enabled"] = s.enabled;
+        o["currentState"] = (s.pin < 49) ? pinOutputStates[s.pin] : false;
+        o["scheduleActive"] = s.wasActive;
     }
     String json;
     serializeJson(doc, json);
@@ -530,13 +544,13 @@ void checkGpioSchedules() {
         }
 
         if (activate) {
+            // Only drive pin on entering the schedule window so manual toggles during an active window are respected!
             if (!sched.wasActive) {
-                pinMode(sched.pin, OUTPUT);
+                setGpioPinLevel(sched.pin, sched.state);
                 LOG_SYS("GPIO", "GPIO Schedule activated: %s (Pin=%d, State=%s)",
                         sched.name.c_str(), sched.pin, sched.state ? "HIGH" : "LOW");
                 sched.wasActive = true;
             }
-            digitalWrite(sched.pin, sched.state ? HIGH : LOW);
             if (!sched.triggered) {
                 sched.triggered = true;
                 if (sched.alertFile.length() > 0) {
@@ -566,8 +580,7 @@ void checkGpioSchedules() {
             }
         }
         if (!anyOtherActive) {
-            pinMode(pin, OUTPUT);
-            digitalWrite(pin, LOW);
+            setGpioPinLevel(pin, false);
         }
     }
     unlockGpio();
@@ -606,8 +619,7 @@ void loadGpioSchedules() {
             e.triggered = false;
             e.wasActive = false;
             if (isValidPin(e.pin)) {
-                pinMode(e.pin, OUTPUT);
-                digitalWrite(e.pin, LOW);
+                setGpioPinLevel(e.pin, false);
             }
             gpioSchedules.push_back(e);
         }
@@ -636,6 +648,8 @@ void saveGpioSchedules() {
         o["repeatCount"] = s.repeatCount;
         o["volume"] = s.volume;
         o["enabled"] = s.enabled;
+        o["currentState"] = (s.pin < 49) ? pinOutputStates[s.pin] : false;
+        o["scheduleActive"] = s.wasActive;
     }
     String json;
     serializeJson(doc, json);
@@ -643,4 +657,109 @@ void saveGpioSchedules() {
     prefs.begin("gpio_sched", false);
     prefs.putString("schedules", json);
     prefs.end();
+}
+
+// ---- Manual GPIO output control & live state queries ----
+static bool isControllableOutputPin(uint8_t pin) {
+    return isValidPin(pin) && !isInputPin(pin);
+}
+
+static void cancelTimersForPinUnlocked(uint8_t pin) {
+    outputTimers.erase(std::remove_if(outputTimers.begin(), outputTimers.end(),
+        [pin](const std::pair<uint8_t, unsigned long>& t) { return t.first == pin; }), outputTimers.end());
+    activeAlertOutputs.erase(std::remove_if(activeAlertOutputs.begin(), activeAlertOutputs.end(),
+        [pin](const ActiveAlertOutput& out) { return out.pin == pin; }), activeAlertOutputs.end());
+}
+
+bool setGpioOutputPin(uint8_t pin, bool state) {
+    if (!isControllableOutputPin(pin)) return false;
+    lockGpio();
+    cancelTimersForPinUnlocked(pin);
+    setGpioPinLevel(pin, state);
+    Serial.printf("[GPIO] Manual set: Pin %d -> %s\n", pin, state ? "HIGH" : "LOW");
+    LOG_SYS("GPIO", "Manual control: Pin %d -> %s", pin, state ? "HIGH (ON)" : "LOW (OFF)");
+    unlockGpio();
+    return true;
+}
+
+bool toggleGpioOutputPin(uint8_t pin, bool* outNewState) {
+    if (!isControllableOutputPin(pin)) return false;
+    lockGpio();
+    cancelTimersForPinUnlocked(pin);
+    bool cur = (pin < 49) ? pinOutputStates[pin] : false;
+    bool nextState = !cur;
+    setGpioPinLevel(pin, nextState);
+    if (outNewState) *outNewState = nextState;
+    Serial.printf("[GPIO] Manual toggle: Pin %d (%s -> %s)\n", pin, cur ? "HIGH" : "LOW", nextState ? "HIGH" : "LOW");
+    LOG_SYS("GPIO", "Manual toggle: Pin %d -> %s", pin, nextState ? "HIGH (ON)" : "LOW (OFF)");
+    unlockGpio();
+    return true;
+}
+
+bool getGpioOutputState(uint8_t pin) {
+    if (pin >= 49) return false;
+    lockGpio();
+    bool st = pinOutputStates[pin];
+    unlockGpio();
+    return st;
+}
+
+String getGpioOutputStatesJson() {
+    lockGpio();
+    DynamicJsonDocument doc(2048);
+    JsonArray arr = doc.to<JsonArray>();
+
+    std::vector<uint8_t> pins = {4, 5, 6, 7, 15};
+    // Also include any other valid output pin referenced in schedules/mappings
+    for (const auto& s : gpioSchedules) {
+        if (isControllableOutputPin(s.pin) && std::find(pins.begin(), pins.end(), s.pin) == pins.end()) {
+            pins.push_back(s.pin);
+        }
+    }
+    for (const auto& o : outputMappings) {
+        if (isControllableOutputPin(o.pin) && std::find(pins.begin(), pins.end(), o.pin) == pins.end()) {
+            pins.push_back(o.pin);
+        }
+    }
+
+    for (uint8_t p : pins) {
+        JsonObject obj = arr.createNestedObject();
+        obj["pin"] = p;
+        obj["state"] = (p < 49) ? pinOutputStates[p] : false;
+
+        String label = "";
+        bool hasSchedule = false;
+        bool scheduleActive = false;
+        for (const auto& s : gpioSchedules) {
+            if (s.pin == p) {
+                hasSchedule = true;
+                if (s.wasActive) scheduleActive = true;
+                if (label.length() == 0 && s.name.length() > 0) label = s.name;
+            }
+        }
+        if (label.length() == 0) {
+            for (const auto& o : outputMappings) {
+                if (o.pin == p && o.alertFile.length() > 0) {
+                    label = "تنبيه: " + o.alertFile;
+                    break;
+                }
+            }
+        }
+        if (label.length() == 0) {
+            for (const auto& in : inputMappings) {
+                if (in.outputPin == p) {
+                    label = in.name.length() > 0 ? ("مرتبط بـ: " + in.name) : ("مرتبط بمدخل " + String(in.pin));
+                    break;
+                }
+            }
+        }
+        obj["label"] = label;
+        obj["hasSchedule"] = hasSchedule;
+        obj["scheduleActive"] = scheduleActive;
+    }
+
+    String json;
+    serializeJson(doc, json);
+    unlockGpio();
+    return json;
 }

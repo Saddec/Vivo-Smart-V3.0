@@ -127,7 +127,7 @@ function showTab(tabName) {
 
   if (tabName === 'files') { loadFileList(); }
   if (tabName === 'scheduler') { loadSchedules(); }
-  if (tabName === 'gpio') { loadGpioMappings(); loadGpioSchedules(); }
+  if (tabName === 'gpio') { loadGpioStates(); loadGpioMappings(); loadGpioSchedules(); }
   if (tabName === 'maghrib') { loadMaghribAlerts(); }
   if (tabName === 'network') { loadWifiStatus(); }
   if (tabName === 'prayer') { loadPrayerTab(previousTab !== 'prayer'); }
@@ -699,7 +699,10 @@ function loadWifiStatus() {
     if (data.connected) {
       if (icon) { icon.className = 'network-icon connected'; icon.innerHTML = '<i class="fas fa-wifi"></i>'; }
       if (title) { title.className = 'network-title connected'; title.textContent = 'متصل'; }
-      if (detail) detail.textContent = `IP: ${data.ip || ''}`;
+      const rawV6 = data.ipv6 || '';
+      const isGlobalV6 = rawV6 && !rawV6.startsWith('fe80') && !rawV6.startsWith('0000') && rawV6 !== '::';
+      const v6Label = isGlobalV6 ? ` | IPv6 عالمي: ${rawV6}` : (rawV6 ? ' | IPv6 محلي فقط (الراوتر لا يوزع IPv6 عالمي)' : '');
+      if (detail) detail.textContent = `IP: ${data.ip || ''}${v6Label}`;
       if (ssidEl) ssidEl.textContent = `الشبكة: ${data.ssid || ''}`;
     } else {
       if (icon) { icon.className = 'network-icon disconnected'; icon.innerHTML = '<i class="fas fa-wifi-slash"></i>'; }
@@ -2206,6 +2209,7 @@ function saveOutputMapping() {
   }).then(() => {
     toast('تم حفظ المخرج');
     loadGpioMappings();
+    loadGpioStates();
   }).catch((err) => toast(`فشل الحفظ: ${err.message}`));
 }
 
@@ -2246,6 +2250,7 @@ function saveSmartInput() {
     toast('تم حفظ المدخل الذكي');
     cancelEditGpioInput();
     loadGpioMappings();
+    loadGpioStates();
   }).catch((err) => toast(`فشل الحفظ: ${err.message}`));
 }
 
@@ -2314,6 +2319,7 @@ function deleteGpioInput(pin) {
   apiPost(`/api/gpio/input/delete?pin=${pin}`, { pin }).then(() => {
     cancelEditGpioInput();
     loadGpioMappings();
+    loadGpioStates();
   }).catch((err) => toast(`فشل الحذف: ${err.message}`));
 }
 
@@ -2325,36 +2331,144 @@ function toggleGpioOutputModeFields() {
   }
 }
 
+function loadGpioStates() {
+  return apiGet('/api/gpio/states', []).then((states) => {
+    const list = Array.isArray(states) ? states : [];
+    appState.gpioStates = {};
+    list.forEach(item => { appState.gpioStates[Number(item.pin)] = item; });
+    renderGpioQuickControls(list);
+    updateGpioInlineToggleButtons();
+    return list;
+  }).catch((err) => console.error('Failed to load GPIO states:', err));
+}
+
+function renderGpioQuickControls(list) {
+  const grid = $('gpioQuickControlGrid');
+  if (!grid) return;
+  if (!list || list.length === 0) {
+    grid.innerHTML = '<p style="opacity:0.7; text-align:center; width:100%;">لا توجد مخارج متاحة</p>';
+    return;
+  }
+  grid.innerHTML = list.map((item) => {
+    const pin = Number(item.pin);
+    const isOn = !!item.state;
+    const labelText = item.label ? safeText(item.label) : 'مخرج حر (متاح)';
+    const schedBadge = item.hasSchedule
+      ? `<span class="gpio-sched-tag">${item.scheduleActive ? '⏰ جدول نشط' : '⏰ مجدول'}</span>`
+      : '';
+    return `
+      <div class="gpio-pin-card ${isOn ? 'is-on' : 'is-off'}" id="gpioPinCard_${pin}">
+        <div class="gpio-pin-header">
+          <strong class="gpio-pin-num"><i class="fas fa-microchip"></i> GPIO ${pin}</strong>
+          <span class="gpio-state-badge ${isOn ? 'on' : 'off'}" id="gpioStateBadge_${pin}">
+            ${isOn ? '🟢 نشط (ON)' : '⚪ متوقف (OFF)'}
+          </span>
+        </div>
+        <div class="gpio-pin-label">${labelText} ${schedBadge}</div>
+        <button type="button" class="gpio-toggle-btn ${isOn ? 'is-on' : 'is-off'}" data-gpio-toggle-pin="${pin}" onclick="toggleGpioPin(${pin})">
+          <i class="fas fa-power-off"></i> ${isOn ? 'إيقاف الآن' : 'تنشيط الآن'}
+        </button>
+      </div>
+    `;
+  }).join('');
+}
+
+function updateGpioInlineToggleButtons() {
+  const states = appState.gpioStates || {};
+  document.querySelectorAll('[data-gpio-inline-pin]').forEach((btn) => {
+    const pin = Number(btn.getAttribute('data-gpio-inline-pin'));
+    const st = states[pin] ? !!states[pin].state : false;
+    btn.className = `gpio-inline-toggle ${st ? 'is-on' : 'is-off'}`;
+    btn.innerHTML = st
+      ? `<i class="fas fa-power-off"></i> إيقاف (نشط)`
+      : `<i class="fas fa-bolt"></i> تنشيط (متوقف)`;
+  });
+}
+
+function toggleGpioPin(pin) {
+  const pinNum = Number(pin);
+  apiPost('/api/gpio/toggle', { pin: pinNum }).then((res) => {
+    const newState = !!(res && res.state);
+    if (!appState.gpioStates) appState.gpioStates = {};
+    if (appState.gpioStates[pinNum]) {
+      appState.gpioStates[pinNum].state = newState;
+    } else {
+      appState.gpioStates[pinNum] = { pin: pinNum, state: newState, label: '', hasSchedule: false, scheduleActive: false };
+    }
+    toast(`GPIO ${pinNum}: ${newState ? 'تم التنشيط (تشغيل) 🟢' : 'تم الإيقاف ⚪'}`);
+    loadGpioStates();
+    loadGpioSchedules();
+  }).catch((err) => toast(`فشل تغيير حالة الدبوس ${pinNum}: ${err.message}`));
+}
+
+function deleteGpioOutput(pin) {
+  if (!confirm(`هل أنت متأكد من حذف ربط المخرج ${pin}؟`)) return;
+  apiPost(`/api/gpio/output/delete?pin=${pin}`, { pin }).then(() => {
+    toast('تم حذف ربط المخرج');
+    loadGpioMappings();
+    loadGpioStates();
+  }).catch((err) => toast(`فشل الحذف: ${err.message}`));
+}
+
 function loadGpioMappings() {
   apiGet('/api/gpio/mappings', {}).then((data) => {
     appState.gpioMappings = data;
     const inputs = data.inputs || [];
-    if (!$('gpioInputsList')) return;
-    if (inputs.length === 0) {
-      $('gpioInputsList').innerHTML = '<p style="text-align:center; opacity:0.7;">لا توجد مدخلات مضافة بعد</p>';
-      populateGpioPins();
-      return;
-    }
-    $('gpioInputsList').innerHTML = inputs.map((inp) => {
-      let info = `<strong>دبوس ${inp.pin}</strong>`;
-      if (inp.name) info += ` (${safeText(inp.name)})`;
-      if (inp.file) info += ` 🎵 ${safeText(inp.file)}`;
-      if (inp.playDuration > 0 || inp.repeatCount > 0) info += ` (مدة ${inp.playDuration}ث، تكرار ${inp.repeatCount})`;
-      if (inp.outputPin && Number(inp.outputPin) !== 0) {
-        info += ` 🔌 مخرج ${inp.outputPin}`;
-        if (inp.outputDuration > 0) info += ` (نبضة ${inp.outputDuration}ث)`;
-        else if (inp.outputDuration === -1) info += ` (تبديل)`;
-        else info += ` (مستمر)`;
+    const outputs = data.outputs || [];
+    if (!appState.gpioStates) appState.gpioStates = {};
+
+    if ($('gpioInputsList')) {
+      if (inputs.length === 0) {
+        $('gpioInputsList').innerHTML = '<p style="text-align:center; opacity:0.7;">لا توجد مدخلات مضافة بعد</p>';
+      } else {
+        $('gpioInputsList').innerHTML = inputs.map((inp) => {
+          let info = `<strong>دبوس ${inp.pin}</strong>`;
+          if (inp.name) info += ` (${safeText(inp.name)})`;
+          if (inp.file) info += ` 🎵 ${safeText(inp.file)}`;
+          if (inp.playDuration > 0 || inp.repeatCount > 0) info += ` (مدة ${inp.playDuration}ث، تكرار ${inp.repeatCount})`;
+          const outPin = Number(inp.outputPin || 0);
+          let toggleBtnHtml = '';
+          if (outPin !== 0) {
+            const st = appState.gpioStates[outPin] ? !!appState.gpioStates[outPin].state : !!inp.outputState;
+            info += ` 🔌 مخرج ${outPin}`;
+            if (inp.outputDuration > 0) info += ` (نبضة ${inp.outputDuration}ث)`;
+            else if (inp.outputDuration === -1) info += ` (تبديل)`;
+            else info += ` (مستمر)`;
+            toggleBtnHtml = `<button type="button" class="gpio-inline-toggle ${st ? 'is-on' : 'is-off'}" data-gpio-inline-pin="${outPin}" onclick="toggleGpioPin(${outPin})" title="تغيير حالة المخرج ${outPin} فوراً">${st ? '<i class="fas fa-power-off"></i> إيقاف (نشط)' : '<i class="fas fa-bolt"></i> تنشيط (متوقف)'}</button>`;
+          }
+          const pinVal = Number(inp.pin);
+          return `<li class="file-item" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+            <span>${info}</span>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+              ${toggleBtnHtml}
+              <button class="btn btn-secondary" onclick="editGpioInput(${pinVal})" style="padding:4px 8px; font-size:12px;"><i class="fas fa-edit"></i> تعديل</button>
+              <button class="btn btn-danger" onclick="deleteGpioInput(${pinVal})" style="padding:4px 8px; font-size:12px;"><i class="fas fa-trash"></i> حذف</button>
+            </div>
+          </li>`;
+        }).join('');
       }
-      const pinVal = Number(inp.pin);
-      return `<li class="file-item" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
-        <span>${info}</span>
-        <div style="display:flex; gap:8px;">
-          <button class="btn btn-secondary" onclick="editGpioInput(${pinVal})" style="padding:4px 8px; font-size:12px;"><i class="fas fa-edit"></i> تعديل</button>
-          <button class="btn btn-danger" onclick="deleteGpioInput(${pinVal})" style="padding:4px 8px; font-size:12px;"><i class="fas fa-trash"></i> حذف</button>
-        </div>
-      </li>`;
-    }).join('');
+    }
+
+    if ($('gpioOutputsList')) {
+      if (outputs.length === 0) {
+        $('gpioOutputsList').innerHTML = '<p style="text-align:center; opacity:0.7;">لا توجد مخارج مرتبطة بالتنبيهات</p>';
+      } else {
+        $('gpioOutputsList').innerHTML = outputs.map((out) => {
+          const pinVal = Number(out.pin);
+          const st = appState.gpioStates[pinVal] ? !!appState.gpioStates[pinVal].state : !!out.currentState;
+          return `<li class="file-item" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+            <span><strong>مخرج GPIO ${pinVal}</strong> | 🔔 تنبيه: ${safeText(out.alert || 'غير محدد')} | ⏱ المدة: ${out.duration || 5} ث</span>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+              <button type="button" class="gpio-inline-toggle ${st ? 'is-on' : 'is-off'}" data-gpio-inline-pin="${pinVal}" onclick="toggleGpioPin(${pinVal})" title="تغيير حالة المخرج ${pinVal} فوراً">
+                ${st ? '<i class="fas fa-power-off"></i> إيقاف (نشط)' : '<i class="fas fa-bolt"></i> تنشيط (متوقف)'}
+              </button>
+              <button class="btn btn-danger" onclick="deleteGpioOutput(${pinVal})" style="padding:4px 8px; font-size:12px;"><i class="fas fa-trash"></i> حذف</button>
+            </div>
+          </li>`;
+        }).join('');
+      }
+    }
+
     populateGpioPins();
   }).catch((err) => console.error('Failed to load GPIO mappings:', err));
 }
@@ -2399,6 +2513,7 @@ function saveGpioSched() {
     toast(editingGpioSchedIndex >= 0 ? 'تم تعديل جدولة المخرج بنجاح' : 'تم إضافة جدولة المخرج بنجاح');
     cancelEditGpioSched();
     loadGpioSchedules();
+    loadGpioStates();
   }).catch((err) => toast(`فشل الحفظ: ${err.message}`));
 }
 
@@ -2490,9 +2605,21 @@ function loadGpioSchedules() {
     const schedules = Array.isArray(data) ? data : [];
     appState.gpioSchedules = schedules;
     if (!$('gpioSchedulesList')) return;
+    if (schedules.length === 0) {
+      $('gpioSchedulesList').innerHTML = '<p style="text-align:center; opacity:0.7;">لا توجد جدولة مخارج مضافة بعد</p>';
+      populateGpioPins();
+      return;
+    }
     $('gpioSchedulesList').innerHTML = schedules.map((s, i) => {
-      let info = `<strong>${safeText(s.name || 'جدولة مخرج')}</strong> (دبوس ${s.pin})`;
-      info += `<br><span style="font-size:0.9em;opacity:0.8;">⚡ الحالة: ${s.state ? 'تشغيل' : 'إيقاف'} | 🕒 ${safeText(s.type)}`;
+      const pinVal = Number(s.pin);
+      const isCurrentlyOn = (appState.gpioStates && appState.gpioStates[pinVal])
+        ? !!appState.gpioStates[pinVal].state
+        : !!s.currentState;
+      const liveBadge = isCurrentlyOn
+        ? '<span style="color:#2ecc71; font-weight:bold; margin-right:6px;">🟢 نشط الآن</span>'
+        : '<span style="color:rgba(255,255,255,0.55); margin-right:6px;">⚪ متوقف الآن</span>';
+      let info = `<strong>${safeText(s.name || 'جدولة مخرج')}</strong> (دبوس ${pinVal}) ${liveBadge}`;
+      info += `<br><span style="font-size:0.9em;opacity:0.8;">⚡ عند البدء: ${s.state ? 'تشغيل' : 'إيقاف'} | 🕒 ${safeText(s.type)}`;
       if (s.type === 'weekly' && s.dayOfWeek !== undefined) info += ` (${formatDays(s.dayOfWeek)})`;
       if (s.type === 'monthly') info += ` (يوم ${s.dayOfMonth})`;
       if (s.type === 'specific') info += ` (${safeText(s.specificDate)})`;
@@ -2510,7 +2637,10 @@ function loadGpioSchedules() {
       
       return `<li class="file-item" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
         <span>${info}</span>
-        <div style="display:flex; gap:8px;">
+        <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+          <button type="button" class="gpio-inline-toggle ${isCurrentlyOn ? 'is-on' : 'is-off'}" data-gpio-inline-pin="${pinVal}" onclick="toggleGpioPin(${pinVal})" title="تغيير حالة الدبوس ${pinVal} فوراً حسب حالته الحالية">
+            ${isCurrentlyOn ? '<i class="fas fa-power-off"></i> إيقاف (نشط)' : '<i class="fas fa-bolt"></i> تنشيط (متوقف)'}
+          </button>
           <button class="btn btn-secondary" onclick="editGpioSched(${i})" style="padding:4px 8px; font-size:12px;"><i class="fas fa-edit"></i> تعديل</button>
           <button class="btn btn-danger" onclick="deleteGpioSched(${i})" style="padding:4px 8px; font-size:12px;"><i class="fas fa-trash"></i> حذف</button>
         </div>
@@ -2525,6 +2655,7 @@ function deleteGpioSched(index) {
   apiPost(`/api/gpio/schedule/delete?index=${index}`, { index }).then(() => {
     cancelEditGpioSched();
     loadGpioSchedules();
+    loadGpioStates();
   }).catch((err) => toast(`فشل الحذف: ${err.message}`));
 }
 

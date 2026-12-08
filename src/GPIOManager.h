@@ -66,4 +66,10 @@ void saveGpioSchedules();
 void triggerAlertOutput(uint8_t pin, const String& mode, const String& durationMode, int durationSec);
 void checkActiveAlertOutputs();
 
+// Manual GPIO output control & live state queries
+bool toggleGpioOutputPin(uint8_t pin, bool* outNewState = nullptr);
+bool setGpioOutputPin(uint8_t pin, bool state);
+bool getGpioOutputState(uint8_t pin);
+String getGpioOutputStatesJson();
+
 #endif

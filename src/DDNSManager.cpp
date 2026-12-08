@@ -4,6 +4,7 @@
 #include "AudioTask.h"
 #include "EidMode.h"
 #include "PrayerTimesEngine.h"
+#include "GPIOManager.h"
 #include "EventLogger.h"
 #include <Preferences.h>
 #include <WiFi.h>
@@ -332,6 +333,8 @@ void DDNSManager::handleTelegramCommand(const String& chatId, const String& text
         msg += "• /eid_on - تفعيل وضع العيد يدوياً\n";
         msg += "• /eid_off - إيقاف وضع العيد اليدوي\n";
         msg += "• /takbeer - تشغيل تكبيرات العيد الآن\n";
+        msg += "• /gpio - عرض حالة مخارج GPIO\n";
+        msg += "• /gpio 4 - تبديل حالة المخرج (تشغيل/إيقاف)\n";
         msg += "• /reboot - إعادة تشغيل الجهاز\n";
         sendTelegramMessage(chatId, msg);
     } else if (cmd == "/status" || cmd == "الحالة") {
@@ -391,6 +394,23 @@ void DDNSManager::handleTelegramCommand(const String& chatId, const String& text
             sendTelegramMessage(chatId, "🕋 جاري تشغيل تكبيرات العيد: " + tf);
         } else {
             sendTelegramMessage(chatId, "❌ لم يتم العثور على ملف تكبيرات العيد على بطاقة SD.");
+        }
+    } else if (cmd == "/gpio" || cmd == "المخارج") {
+        const uint8_t pins[] = {4, 5, 6, 7, 15};
+        String msg = "⚡ حالة مخارج GPIO الحالية:\n";
+        for (uint8_t p : pins) {
+            bool st = getGpioOutputState(p);
+            msg += "• GPIO " + String(p) + ": " + String(st ? "نشط 🟢 (HIGH)" : "متوقف ⚪ (LOW)") + "\n";
+        }
+        msg += "\nلتبديل أي مخرج أرسل: /gpio 4";
+        sendTelegramMessage(chatId, msg);
+    } else if (cmd.startsWith("/gpio ")) {
+        int p = cmd.substring(6).toInt();
+        bool newState = false;
+        if (toggleGpioOutputPin((uint8_t)p, &newState)) {
+            sendTelegramMessage(chatId, "⚡ تم تغيير حالة GPIO " + String(p) + " إلى: " + String(newState ? "نشط 🟢 (HIGH)" : "متوقف ⚪ (LOW)"));
+        } else {
+            sendTelegramMessage(chatId, "❌ رقم الدبوس غير صالح للمخارج. الدبابيس المتاحة: 4, 5, 6, 7, 15");
         }
     } else if (cmd == "/reboot") {
         sendTelegramMessage(chatId, "🔄 جاري إعادة تشغيل الجهاز...");

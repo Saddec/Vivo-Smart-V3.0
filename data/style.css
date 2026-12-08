@@ -1687,4 +1687,142 @@ body.is-mobile.logged-in .mobile-header {
   padding: 14px 18px !important;
 }
 
+/* =========================================================
+   GPIO Manual Quick Control Cards & Live Toggle Buttons
+========================================================= */
+.gpio-quick-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  gap: 14px;
+}
+
+.gpio-pin-card {
+  background: rgba(15, 12, 34, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 14px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: all 0.25s ease;
+}
+
+.gpio-pin-card.is-on {
+  border-color: rgba(46, 204, 113, 0.65);
+  box-shadow: 0 0 18px rgba(46, 204, 113, 0.2);
+  background: rgba(20, 48, 36, 0.55);
+}
+
+.gpio-pin-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.gpio-pin-num {
+  color: #ffffff;
+  font-size: 15px;
+}
+
+.gpio-state-badge {
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 12px;
+}
+
+.gpio-state-badge.on {
+  background: rgba(46, 204, 113, 0.2);
+  color: #2ecc71;
+  border: 1px solid rgba(46, 204, 113, 0.45);
+}
+
+.gpio-state-badge.off {
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.7);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.gpio-pin-label {
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.75);
+  min-height: 20px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.gpio-sched-tag {
+  font-size: 11px;
+  background: rgba(0, 242, 254, 0.14);
+  color: #00f2fe;
+  padding: 2px 7px;
+  border-radius: 8px;
+  border: 1px solid rgba(0, 242, 254, 0.3);
+}
+
+.gpio-toggle-btn {
+  width: 100%;
+  height: 40px;
+  border: none;
+  border-radius: 10px;
+  font-size: 13.5px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  transition: all 0.2s ease;
+}
+
+.gpio-toggle-btn.is-off {
+  background: linear-gradient(135deg, #00f2fe, #4facfe);
+  color: #0b1021;
+  box-shadow: 0 4px 12px rgba(0, 242, 254, 0.25);
+}
+
+.gpio-toggle-btn.is-on {
+  background: linear-gradient(135deg, #e74c3c, #c0392b);
+  color: #ffffff;
+  box-shadow: 0 4px 12px rgba(231, 76, 60, 0.35);
+}
+
+.gpio-toggle-btn:hover {
+  transform: translateY(-1px);
+  filter: brightness(1.1);
+}
+
+.gpio-inline-toggle {
+  border: none;
+  border-radius: 8px;
+  padding: 5px 12px;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: all 0.2s ease;
+}
+
+.gpio-inline-toggle.is-off {
+  background: linear-gradient(135deg, #2ecc71, #27ae60);
+  color: #ffffff;
+  box-shadow: 0 3px 10px rgba(46, 204, 113, 0.25);
+}
+
+.gpio-inline-toggle.is-on {
+  background: linear-gradient(135deg, #e74c3c, #c0392b);
+  color: #ffffff;
+  box-shadow: 0 3px 10px rgba(231, 76, 60, 0.3);
+}
+
+.gpio-inline-toggle:hover {
+  transform: translateY(-1px);
+  filter: brightness(1.12);
+}
+
 

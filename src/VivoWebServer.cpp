@@ -46,8 +46,10 @@ static String wifiConnectSsid = "";
 static String wifiConnectPass = "";
 
 static void wifiConnectTask(void *pvParameters) {
-    WiFi.mode(WIFI_AP_STA);
-    WiFi.softAP("VivoSmart-Setup");
+    bool apAlreadyRunning = (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA);
+    if (!apAlreadyRunning) {
+        WiFi.mode(WIFI_STA);
+    }
     WiFi.disconnect(false);
     vTaskDelay(pdMS_TO_TICKS(100));
 
@@ -72,6 +74,7 @@ static void wifiConnectTask(void *pvParameters) {
     }
 
     WiFi.begin(wifiConnectSsid.c_str(), wifiConnectPass.c_str());
+    WiFi.enableIpV6();
     wifiConnectPending = false;
     vTaskDelete(NULL);
 }
@@ -1842,6 +1845,35 @@ void startWebServer() {
     server.on("/api/gpio/output", HTTP_POST, [](AsyncWebServerRequest *request) {
         addOutputMapping(postValue(request, "pin", "0").toInt(), postValue(request, "alert", ""), postValue(request, "duration", "5").toInt());
         sendOk(request);
+    });
+    server.on("/api/gpio/output/delete", HTTP_POST, [](AsyncWebServerRequest *request) {
+        int pin = postValue(request, "pin", "0").toInt();
+        removeOutputMapping(pin);
+        sendOk(request);
+    });
+    server.on("/api/gpio/states", HTTP_GET, [](AsyncWebServerRequest *request) {
+        request->send(200, "application/json", getGpioOutputStatesJson());
+    });
+    server.on("/api/gpio/toggle", HTTP_POST, [](AsyncWebServerRequest *request) {
+        int pin = postValue(request, "pin", "0").toInt();
+        bool hasExplicitState = request->hasParam("state", true) || request->hasParam("state");
+        bool newState = false;
+        bool ok = false;
+        if (hasExplicitState) {
+            newState = postBool(request, "state", false);
+            ok = setGpioOutputPin((uint8_t)pin, newState);
+        } else {
+            ok = toggleGpioOutputPin((uint8_t)pin, &newState);
+        }
+        if (!ok) {
+            request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid output pin\"}");
+            return;
+        }
+        DynamicJsonDocument doc(128);
+        doc["ok"] = true;
+        doc["pin"] = pin;
+        doc["state"] = newState;
+        sendJson(request, doc);
     });
     server.on("/api/gpio/schedule/list", HTTP_GET, [](AsyncWebServerRequest *request) {
         request->send(200, "application/json", getGpioSchedulesJson());
