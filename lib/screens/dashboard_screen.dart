@@ -45,6 +45,46 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
   // Quick player states
   String? _selectedQuickPlayerFile;
 
+  // Live GPIO quick output mode selections per pin
+  final Map<int, String> _selectedGpioOutputModes = {};
+
+  static const List<Map<String, String>> _gpioOutputModes = [
+    {'value': 'continuous', 'label': '💡 مستمر (Continuous)'},
+    {'value': 'flasher', 'label': '⚡ فلاشر عادي (Flasher)'},
+    {'value': 'fast_flash', 'label': '🚨 فلاشر سريع (Strobe)'},
+    {'value': 'double_flash', 'label': '✨ وميض مزدوج (Double)'},
+    {'value': 'pulse', 'label': '🔔 نبضة إمبلس (Pulse)'},
+    {'value': 'soft_fade', 'label': '🌅 تشغيل ناعم تدريجي (Soft Fade)'},
+    {'value': 'breathe', 'label': '🌊 تنفس ناعم (Breathe PWM)'},
+    {'value': 'heartbeat', 'label': '💓 نبض قلب ناعم (Heartbeat)'},
+    {'value': 'sos', 'label': '🆘 طوارئ (SOS)'},
+  ];
+
+  String _sanitizeGpioMode(dynamic raw) {
+    final v = (raw ?? 'continuous').toString();
+    for (final m in _gpioOutputModes) {
+      if (m['value'] == v) return v;
+    }
+    return 'continuous';
+  }
+
+  String _gpioModeLabel(dynamic raw) {
+    final v = _sanitizeGpioMode(raw);
+    for (final m in _gpioOutputModes) {
+      if (m['value'] == v) return m['label']!;
+    }
+    return '💡 مستمر (Continuous)';
+  }
+
+  List<DropdownMenuItem<String>> _buildGpioModeDropdownItems() {
+    return _gpioOutputModes
+        .map((m) => DropdownMenuItem<String>(
+              value: m['value'],
+              child: Text(m['label']!, overflow: TextOverflow.ellipsis),
+            ))
+        .toList();
+  }
+
   // Eid mode local editing states
   String? _selectedEidTakbeerFile;
   int? _localEidTakbeerVolume;
@@ -4152,13 +4192,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     if (!const [4, 5, 6, 7, 15].contains(gpioPin)) {
       gpioPin = 4;
     }
-    String gpioMode = 'continuous';
-    if (isEdit && alert['gpioMode'] != null) {
-      gpioMode = alert['gpioMode'].toString();
-    }
-    if (!const ['continuous', 'flasher', 'pulse'].contains(gpioMode)) {
-      gpioMode = 'continuous';
-    }
+    String gpioMode = _sanitizeGpioMode(isEdit ? alert['gpioMode'] : 'continuous');
     String gpioDurMode = 'audio_duration';
     if (isEdit && alert['gpioDurationMode'] != null) {
       gpioDurMode = alert['gpioDurationMode'].toString();
@@ -5215,11 +5249,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                                   fillColor: Colors.white.withOpacity(0.01),
                                   border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
                                 ),
-                                items: const [
-                                  DropdownMenuItem<String>(value: 'continuous', child: Text('مستمر (طوال الملف)')),
-                                  DropdownMenuItem<String>(value: 'flasher', child: Text('فلاشر (فلاش متقطع)')),
-                                  DropdownMenuItem<String>(value: 'pulse', child: Text('نبضة قصيرة')),
-                                ],
+                                items: _buildGpioModeDropdownItems(),
                                 onChanged: (val) {
                                   setSheetState(() {
                                     gpioMode = val ?? 'continuous';
@@ -5429,12 +5459,460 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         final inputsList = mappings['inputs'] as List? ?? [];
         final outputsList = mappings['outputs'] as List? ?? [];
         final schedulesList = stateModel.schedules;
+        final outputStates = stateModel.outputStates;
+        final inputStates = stateModel.inputStates;
+
+        final Map<int, Map<String, dynamic>> outStateMap = {};
+        for (final item in outputStates) {
+          if (item is Map) {
+            final p = int.tryParse(item['pin']?.toString() ?? '') ?? 0;
+            if (p > 0) outStateMap[p] = Map<String, dynamic>.from(item);
+          }
+        }
 
         return SingleChildScrollView(
           padding: const EdgeInsets.all(16),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              // === Live Outputs Quick Control Panel ===
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: const Color(0x7316132C),
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: const Color(0xFF00F2FE).withOpacity(0.25)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(Icons.bolt, color: Color(0xFF00F2FE), size: 22),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'التحكم اليدوي الفوري بالمخارج (Outputs)',
+                                style: GoogleFonts.cairo(color: const Color(0xFF00F2FE), fontWeight: FontWeight.bold, fontSize: 14),
+                              ),
+                              Text(
+                                'اختر نمط التشغيل (مستمر، فلاشر، تشغيل ناعم، تنفس...) واضغط للتشغيل أو الإيقاف فوراً',
+                                style: GoogleFonts.cairo(color: Colors.white60, fontSize: 11),
+                              ),
+                            ],
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.refresh, color: Color(0xFF00F2FE)),
+                          tooltip: 'تحديث الحالة',
+                          onPressed: () => ref.read(gpioProvider.notifier).refresh(),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    if (outputStates.isEmpty)
+                      Center(
+                        child: Text('لا توجد مخارج متاحة حالياً', style: GoogleFonts.cairo(color: Colors.white38, fontSize: 12)),
+                      )
+                    else
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 10,
+                        children: outputStates.map((raw) {
+                          final item = Map<String, dynamic>.from(raw as Map);
+                          final int pin = int.tryParse(item['pin']?.toString() ?? '') ?? 0;
+                          final bool isOn = item['state'] == true;
+                          final String serverMode = _sanitizeGpioMode(item['mode']);
+                          final String selectedMode = isOn
+                              ? serverMode
+                              : (_selectedGpioOutputModes[pin] ?? serverMode);
+                          final String label = (item['label']?.toString() ?? '').trim();
+                          final bool hasSchedule = item['hasSchedule'] == true;
+                          final bool schedActive = item['scheduleActive'] == true;
+
+                          return SizedBox(
+                            width: MediaQuery.of(context).size.width > 640 ? 220 : double.infinity,
+                            child: Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: isOn
+                                    ? const Color(0xFF143024).withOpacity(0.75)
+                                    : const Color(0xFF0F0C22).withOpacity(0.8),
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(
+                                  color: isOn
+                                      ? const Color(0xFF2ECC71).withOpacity(0.7)
+                                      : Colors.white.withOpacity(0.12),
+                                ),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Row(
+                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                    children: [
+                                      Text(
+                                        'GPIO $pin',
+                                        style: GoogleFonts.cairo(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14),
+                                      ),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                        decoration: BoxDecoration(
+                                          color: isOn
+                                              ? const Color(0xFF2ECC71).withOpacity(0.2)
+                                              : Colors.white.withOpacity(0.08),
+                                          borderRadius: BorderRadius.circular(10),
+                                          border: Border.all(
+                                            color: isOn
+                                                ? const Color(0xFF2ECC71).withOpacity(0.5)
+                                                : Colors.white24,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          isOn ? '🟢 نشط' : '⚪ متوقف',
+                                          style: GoogleFonts.cairo(
+                                            color: isOn ? const Color(0xFF2ECC71) : Colors.white70,
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    label.isNotEmpty ? label : 'مخرج حر (متاح)',
+                                    style: GoogleFonts.cairo(color: Colors.white70, fontSize: 11.5),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  if (hasSchedule) ...[
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      schedActive ? '⏰ جدول نشط الآن' : '⏰ مرتبط بجدول',
+                                      style: GoogleFonts.cairo(color: const Color(0xFF00F2FE), fontSize: 10.5),
+                                    ),
+                                  ],
+                                  const SizedBox(height: 8),
+                                  DropdownButtonFormField<String>(
+                                    dropdownColor: const Color(0xFF1C132E),
+                                    isExpanded: true,
+                                    isDense: true,
+                                    value: selectedMode,
+                                    style: GoogleFonts.cairo(color: Colors.white, fontSize: 12),
+                                    decoration: InputDecoration(
+                                      contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                      filled: true,
+                                      fillColor: Colors.black.withOpacity(0.35),
+                                      enabledBorder: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(10),
+                                        borderSide: BorderSide(color: const Color(0xFF00F2FE).withOpacity(0.3)),
+                                      ),
+                                      focusedBorder: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(10),
+                                        borderSide: const BorderSide(color: Color(0xFF00F2FE)),
+                                      ),
+                                    ),
+                                    items: _buildGpioModeDropdownItems(),
+                                    onChanged: (val) async {
+                                      if (val == null) return;
+                                      setState(() {
+                                        _selectedGpioOutputModes[pin] = val;
+                                      });
+                                      if (isOn) {
+                                        final res = await ref.read(gpioProvider.notifier).toggleGpioOutput(
+                                          pin,
+                                          state: true,
+                                          mode: val,
+                                        );
+                                        if (context.mounted) {
+                                          ScaffoldMessenger.of(context).showSnackBar(
+                                            SnackBar(
+                                              content: Text(res['ok'] == true
+                                                  ? 'GPIO $pin: تم التحويل إلى ${_gpioModeLabel(val)}'
+                                                  : 'فشل تغيير النمط'),
+                                              backgroundColor: res['ok'] == true ? Colors.teal : Colors.redAccent,
+                                              duration: const Duration(seconds: 2),
+                                            ),
+                                          );
+                                        }
+                                        if (val == 'pulse') {
+                                          Future.delayed(const Duration(milliseconds: 2300), () {
+                                            if (mounted) ref.read(gpioProvider.notifier).refresh();
+                                          });
+                                        }
+                                      }
+                                    },
+                                  ),
+                                  const SizedBox(height: 8),
+                                  ElevatedButton.icon(
+                                    icon: Icon(isOn ? Icons.power_settings_new : Icons.flash_on, size: 16),
+                                    label: Text(
+                                      isOn ? 'إيقاف الآن' : 'تنشيط بالنمط',
+                                      style: GoogleFonts.cairo(fontWeight: FontWeight.bold, fontSize: 12.5),
+                                    ),
+                                    style: ElevatedButton.styleFrom(
+                                      backgroundColor: isOn ? Colors.redAccent : const Color(0xFF00F2FE),
+                                      foregroundColor: isOn ? Colors.white : const Color(0xFF0B1021),
+                                      padding: const EdgeInsets.symmetric(vertical: 8),
+                                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                                    ),
+                                    onPressed: () async {
+                                      final chosenMode = _selectedGpioOutputModes[pin] ?? selectedMode;
+                                      final res = await ref.read(gpioProvider.notifier).toggleGpioOutput(
+                                        pin,
+                                        mode: chosenMode,
+                                      );
+                                      final nowOn = res['state'] == true;
+                                      if (context.mounted) {
+                                        ScaffoldMessenger.of(context).showSnackBar(
+                                          SnackBar(
+                                            content: Text(res['ok'] == true
+                                                ? 'GPIO $pin: ${nowOn ? 'تم التشغيل (${_gpioModeLabel(res['mode'] ?? chosenMode)})' : 'تم الإيقاف'}'
+                                                : 'فشل التحكم بالمخرج $pin'),
+                                            backgroundColor: res['ok'] == true
+                                                ? (nowOn ? Colors.green : Colors.blueGrey)
+                                                : Colors.redAccent,
+                                            duration: const Duration(seconds: 2),
+                                          ),
+                                        );
+                                      }
+                                      if (nowOn && (res['mode'] ?? chosenMode) == 'pulse') {
+                                        Future.delayed(const Duration(milliseconds: 2300), () {
+                                          if (mounted) ref.read(gpioProvider.notifier).refresh();
+                                        });
+                                      }
+                                    },
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        }).toList(),
+                      ),
+                  ],
+                ),
+              ),
+
+              const SizedBox(height: 16),
+
+              // === Live Inputs Quick Control & Simulation Panel ===
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: const Color(0x7316132C),
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: Colors.amberAccent.withOpacity(0.28)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(Icons.login, color: Colors.amberAccent, size: 22),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'التحكم والاختبار الفوري للمدخلات (Inputs)',
+                                style: GoogleFonts.cairo(color: Colors.amberAccent, fontWeight: FontWeight.bold, fontSize: 14),
+                              ),
+                              Text(
+                                'متابعة الحالة الحية للمدخلات مع زر تشغيل/محاكاة لتجربة الصوت والمخرج المرتبط فوراً',
+                                style: GoogleFonts.cairo(color: Colors.white60, fontSize: 11),
+                              ),
+                            ],
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.refresh, color: Colors.amberAccent),
+                          tooltip: 'تحديث المدخلات',
+                          onPressed: () => ref.read(gpioProvider.notifier).refresh(),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    if (inputStates.isEmpty)
+                      Center(
+                        child: Text('لا توجد مدخلات متاحة حالياً', style: GoogleFonts.cairo(color: Colors.white38, fontSize: 12)),
+                      )
+                    else
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 10,
+                        children: inputStates.map((raw) {
+                          final item = Map<String, dynamic>.from(raw as Map);
+                          final int pin = int.tryParse(item['pin']?.toString() ?? '') ?? 0;
+                          final bool isActive = item['active'] == true;
+                          final bool isVirt = item['virtualActive'] == true;
+                          final bool configured = item['configured'] == true;
+                          final String name = (item['name']?.toString() ?? '').trim();
+                          final String file = (item['file']?.toString() ?? '').trim();
+                          final int outPin = int.tryParse(item['outputPin']?.toString() ?? '') ?? 0;
+                          final int outDur = int.tryParse(item['outputDuration']?.toString() ?? '') ?? 0;
+                          final String outPattern = _sanitizeGpioMode(item['outputPattern']);
+                          final bool isLevelHold = configured && outPin > 0 && outDur == 0;
+
+                          final String title = name.isNotEmpty
+                              ? name
+                              : (configured ? 'مدخل مبرمج $pin' : 'مدخل حر (غير مربوط)');
+                          final String btnLabel = isLevelHold
+                              ? (isVirt ? 'إيقاف المحاكاة' : 'تنشيط المدخل')
+                              : (configured ? 'تشغيل / محاكاة الآن' : (isVirt ? 'إيقاف الاختبار' : 'اختبار المدخل'));
+
+                          Map<String, dynamic>? existingMapping;
+                          for (final m in inputsList) {
+                            if (m is Map && (int.tryParse(m['pin']?.toString() ?? '') ?? 0) == pin) {
+                              existingMapping = Map<String, dynamic>.from(m);
+                              break;
+                            }
+                          }
+
+                          return SizedBox(
+                            width: MediaQuery.of(context).size.width > 640 ? 220 : double.infinity,
+                            child: Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: isActive
+                                    ? const Color(0xFF362610).withOpacity(0.75)
+                                    : const Color(0xFF0F0C22).withOpacity(0.8),
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(
+                                  color: isActive
+                                      ? Colors.amberAccent.withOpacity(0.75)
+                                      : Colors.white.withOpacity(0.12),
+                                ),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Row(
+                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                    children: [
+                                      Text(
+                                        'IN GPIO $pin',
+                                        style: GoogleFonts.cairo(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14),
+                                      ),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                        decoration: BoxDecoration(
+                                          color: isActive
+                                              ? Colors.amber.withOpacity(0.22)
+                                              : Colors.white.withOpacity(0.08),
+                                          borderRadius: BorderRadius.circular(10),
+                                          border: Border.all(
+                                            color: isActive ? Colors.amberAccent : Colors.white24,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          isActive ? '🟠 نشط' : '⚪ خامل',
+                                          style: GoogleFonts.cairo(
+                                            color: isActive ? Colors.amberAccent : Colors.white70,
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    title,
+                                    style: GoogleFonts.cairo(color: Colors.white, fontWeight: FontWeight.w600, fontSize: 12),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  if (file.isNotEmpty)
+                                    Text(
+                                      '🎵 $file',
+                                      style: GoogleFonts.cairo(color: const Color(0xFF00F2FE), fontSize: 11),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  if (outPin > 0)
+                                    Text(
+                                      '🔌 مخرج $outPin (${_gpioModeLabel(outPattern)})',
+                                      style: GoogleFonts.cairo(color: const Color(0xFFD2A8FF), fontSize: 11),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  const SizedBox(height: 8),
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: ElevatedButton.icon(
+                                          icon: Icon(isVirt ? Icons.stop_circle_outlined : Icons.play_circle_fill, size: 16),
+                                          label: Text(
+                                            btnLabel,
+                                            style: GoogleFonts.cairo(fontWeight: FontWeight.bold, fontSize: 12),
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                          style: ElevatedButton.styleFrom(
+                                            backgroundColor: isVirt ? Colors.redAccent : Colors.amber,
+                                            foregroundColor: isVirt ? Colors.white : const Color(0xFF0B1021),
+                                            padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 8),
+                                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                                          ),
+                                          onPressed: () async {
+                                            final res = await ref.read(gpioProvider.notifier).triggerGpioInput(pin);
+                                            if (context.mounted) {
+                                              final summary = (res['summary']?.toString() ?? '').isNotEmpty
+                                                  ? res['summary'].toString()
+                                                  : (res['ok'] == true ? 'تم تشغيل المدخل $pin' : 'فشل تشغيل المدخل $pin');
+                                              ScaffoldMessenger.of(context).showSnackBar(
+                                                SnackBar(
+                                                  content: Text('IN GPIO $pin: $summary'),
+                                                  backgroundColor: res['ok'] == true ? Colors.amber.shade800 : Colors.redAccent,
+                                                  duration: const Duration(seconds: 2),
+                                                ),
+                                              );
+                                            }
+                                            if (outPin > 0 && outDur > 0) {
+                                              Future.delayed(Duration(milliseconds: outDur * 1000 + 500), () {
+                                                if (mounted) ref.read(gpioProvider.notifier).refresh();
+                                              });
+                                            }
+                                          },
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      InkWell(
+                                        onTap: () => _showAddInputMappingDialog(
+                                          context,
+                                          initialPin: pin,
+                                          existing: existingMapping,
+                                        ),
+                                        borderRadius: BorderRadius.circular(10),
+                                        child: Container(
+                                          height: 36,
+                                          width: 36,
+                                          decoration: BoxDecoration(
+                                            color: Colors.white.withOpacity(0.08),
+                                            borderRadius: BorderRadius.circular(10),
+                                            border: Border.all(color: Colors.white24),
+                                          ),
+                                          child: const Icon(Icons.tune, color: Colors.white70, size: 18),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        }).toList(),
+                      ),
+                  ],
+                ),
+              ),
+
+              const SizedBox(height: 22),
+
               // Section 1: Inputs Mappings
               Row(
                 children: [
@@ -5471,19 +5949,20 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                   itemCount: inputsList.length,
                   separatorBuilder: (context, index) => const SizedBox(height: 8),
                   itemBuilder: (context, index) {
-                    final item = inputsList[index];
-                    final String name = item['name'] ?? '';
-                    final int pin = item['pin'] ?? 0;
-                    final String file = item['file'] ?? '';
-                    final int outPin = item['outputPin'] ?? 0;
-                    final int outDur = item['outputDuration'] ?? 0;
+                    final item = Map<String, dynamic>.from(inputsList[index] as Map);
+                    final String name = (item['name'] ?? '').toString();
+                    final int pin = int.tryParse(item['pin']?.toString() ?? '') ?? 0;
+                    final String file = (item['file'] ?? '').toString();
+                    final int outPin = int.tryParse(item['outputPin']?.toString() ?? '') ?? 0;
+                    final int outDur = int.tryParse(item['outputDuration']?.toString() ?? '') ?? 0;
+                    final String outPat = _sanitizeGpioMode(item['outputPattern']);
 
                     return Container(
                       padding: const EdgeInsets.all(12),
                       decoration: BoxDecoration(
-                        color: Colors.white.withOpacity(0.02),
+                        color: Colors.white.withOpacity(0.03),
                         borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: Colors.white.withOpacity(0.04)),
+                        border: Border.all(color: Colors.white.withOpacity(0.06)),
                       ),
                       child: Row(
                         children: [
@@ -5492,25 +5971,45 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  '$name (منفذ الإدخال: $pin)',
+                                  '${name.isNotEmpty ? name : 'مدخل بدون اسم'} (منفذ الإدخال: $pin)',
                                   style: GoogleFonts.cairo(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13),
                                 ),
                                 if (file.isNotEmpty) ...[
                                   const SizedBox(height: 4),
                                   Text(
-                                    'تشغيل صوت: $file',
-                                    style: const TextStyle(fontFamily: 'monospace', color: Colors.white54, fontSize: 11),
+                                    '🎵 تشغيل صوت: $file',
+                                    style: const TextStyle(fontFamily: 'monospace', color: Colors.white60, fontSize: 11),
                                   ),
                                 ],
                                 if (outPin > 0) ...[
                                   const SizedBox(height: 4),
                                   Text(
-                                    'تحفيز مخرج: $outPin (لمدة: ${outDur == -1 ? 'تبديل' : '$outDur ثانية'})',
-                                    style: GoogleFonts.cairo(color: Colors.white38, fontSize: 11),
+                                    '🔌 مخرج $outPin (${outDur == -1 ? 'تبديل' : outDur > 0 ? 'نبضة $outDur ث' : 'مستمر'}) • ${_gpioModeLabel(outPat)}',
+                                    style: GoogleFonts.cairo(color: Colors.white54, fontSize: 11),
                                   ),
                                 ],
                               ],
                             ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.play_arrow_rounded, color: Colors.amberAccent),
+                            tooltip: 'تشغيل / محاكاة',
+                            onPressed: () async {
+                              final res = await ref.read(gpioProvider.notifier).triggerGpioInput(pin);
+                              if (context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text(res['summary']?.toString() ?? (res['ok'] == true ? 'تم تشغيل المدخل $pin' : 'فشل التشغيل')),
+                                    backgroundColor: res['ok'] == true ? Colors.amber.shade800 : Colors.redAccent,
+                                  ),
+                                );
+                              }
+                            },
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.edit_outlined, color: Color(0xFF00F2FE)),
+                            tooltip: 'تعديل',
+                            onPressed: () => _showAddInputMappingDialog(context, initialPin: pin, existing: item),
                           ),
                           IconButton(
                             icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
@@ -5534,14 +6033,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
               const SizedBox(height: 24),
 
-              // Section 2: Outputs Mappings
+              // Section 2: Outputs Mappings (linked to existing alerts)
               Row(
                 children: [
                   const Icon(Icons.logout, color: Color(0xFFBF5AF2), size: 20),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      'مخططات المخارج المرتبطة بالأصوات',
+                      'ربط المخارج بالتنبيهات (Outputs Mappings)',
                       style: GoogleFonts.cairo(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14),
                     ),
                   ),
@@ -5560,7 +6059,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: Center(
-                    child: Text('لا توجد مخططات مخارج معينة حالياً', style: GoogleFonts.cairo(color: Colors.white38, fontSize: 12)),
+                    child: Text('لا توجد مخططات مخارج مرتبطة بالتنبيهات حالياً', style: GoogleFonts.cairo(color: Colors.white38, fontSize: 12)),
                   ),
                 )
               else
@@ -5570,17 +6069,19 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                   itemCount: outputsList.length,
                   separatorBuilder: (context, index) => const SizedBox(height: 8),
                   itemBuilder: (context, index) {
-                    final item = outputsList[index];
-                    final int pin = item['pin'] ?? 0;
-                    final String alert = item['alert'] ?? '';
-                    final int duration = item['duration'] ?? 5;
+                    final item = Map<String, dynamic>.from(outputsList[index] as Map);
+                    final int pin = int.tryParse(item['pin']?.toString() ?? '') ?? 0;
+                    final String alert = (item['alert'] ?? '').toString();
+                    final int duration = int.tryParse(item['duration']?.toString() ?? '') ?? 5;
+                    final String mode = _sanitizeGpioMode(item['mode']);
+                    final bool isOn = outStateMap[pin]?['state'] == true || item['currentState'] == true;
 
                     return Container(
                       padding: const EdgeInsets.all(12),
                       decoration: BoxDecoration(
-                        color: Colors.white.withOpacity(0.02),
+                        color: Colors.white.withOpacity(0.03),
                         borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: Colors.white.withOpacity(0.04)),
+                        border: Border.all(color: Colors.white.withOpacity(0.06)),
                       ),
                       child: Row(
                         children: [
@@ -5589,24 +6090,47 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  'منفذ الإخراج: $pin',
+                                  'مخرج GPIO $pin • ${isOn ? '🟢 نشط' : '⚪ متوقف'}',
                                   style: GoogleFonts.cairo(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13),
                                 ),
                                 const SizedBox(height: 4),
                                 Text(
-                                  'يتحفز عند تشغيل: $alert',
-                                  style: const TextStyle(fontFamily: 'monospace', color: Colors.white54, fontSize: 11),
+                                  '🔔 التنبيه المرتبط: $alert',
+                                  style: GoogleFonts.cairo(color: const Color(0xFF00F2FE), fontSize: 11.5),
                                 ),
                                 const SizedBox(height: 2),
                                 Text(
-                                  'مدة التشغيل الافتراضية: $duration ثانية',
-                                  style: GoogleFonts.cairo(color: Colors.white38, fontSize: 11),
+                                  '🎨 النمط: ${_gpioModeLabel(mode)} | ⏱ المدة: $duration ث',
+                                  style: GoogleFonts.cairo(color: Colors.white54, fontSize: 11),
                                 ),
                               ],
                             ),
                           ),
-                          // Output mapping deletion is not natively exposed as a separate URL, 
-                          // but overwriting pin with an empty alert mapping removes it, or it is managed on system.
+                          IconButton(
+                            icon: Icon(
+                              isOn ? Icons.power_settings_new : Icons.bolt,
+                              color: isOn ? Colors.redAccent : const Color(0xFF2ECC71),
+                            ),
+                            tooltip: isOn ? 'إيقاف المخرج' : 'تجربة المخرج بالنمط',
+                            onPressed: () async {
+                              await ref.read(gpioProvider.notifier).toggleGpioOutput(pin, mode: mode);
+                            },
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
+                            tooltip: 'حذف الربط',
+                            onPressed: () async {
+                              final success = await ref.read(gpioProvider.notifier).deleteOutputMapping(pin);
+                              if (context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text(success ? 'تم حذف ربط المخرج بنجاح' : 'فشل حذف ربط المخرج'),
+                                    backgroundColor: success ? Colors.green : Colors.redAccent,
+                                  ),
+                                );
+                              }
+                            },
+                          ),
                         ],
                       ),
                     );
@@ -5651,22 +6175,24 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                   itemCount: schedulesList.length,
                   separatorBuilder: (context, index) => const SizedBox(height: 8),
                   itemBuilder: (context, index) {
-                    final s = schedulesList[index];
-                    final String name = s['name'] ?? '';
-                    final int pin = s['pin'] ?? 0;
-                    final bool state = s['state'] ?? true;
-                    final String type = s['type'] ?? 'daily';
-                    final int startH = s['startHour'] ?? 0;
-                    final int startM = s['startMin'] ?? 0;
-                    final int endH = s['endHour'] ?? 0;
-                    final int endM = s['endMin'] ?? 0;
+                    final s = Map<String, dynamic>.from(schedulesList[index] as Map);
+                    final String name = (s['name'] ?? '').toString();
+                    final int pin = int.tryParse(s['pin']?.toString() ?? '') ?? 0;
+                    final bool state = s['state'] == true;
+                    final String mode = _sanitizeGpioMode(s['mode']);
+                    final String type = (s['type'] ?? 'daily').toString();
+                    final int startH = int.tryParse(s['startHour']?.toString() ?? '') ?? 0;
+                    final int startM = int.tryParse(s['startMin']?.toString() ?? '') ?? 0;
+                    final int endH = int.tryParse(s['endHour']?.toString() ?? '') ?? 0;
+                    final int endM = int.tryParse(s['endMin']?.toString() ?? '') ?? 0;
+                    final bool isOn = outStateMap[pin]?['state'] == true || s['currentState'] == true;
 
                     return Container(
                       padding: const EdgeInsets.all(12),
                       decoration: BoxDecoration(
-                        color: Colors.white.withOpacity(0.02),
+                        color: Colors.white.withOpacity(0.03),
                         borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: Colors.white.withOpacity(0.04)),
+                        border: Border.all(color: Colors.white.withOpacity(0.06)),
                       ),
                       child: Row(
                         children: [
@@ -5675,9 +6201,16 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  '$name (منفذ: $pin -> ${state ? 'تفعيل/HIGH' : 'إيقاف/LOW'})',
+                                  '$name (منفذ: $pin -> ${state ? 'تشغيل' : 'إيقاف'})',
                                   style: GoogleFonts.cairo(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13),
                                 ),
+                                if (state) ...[
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '🎨 النمط: ${_gpioModeLabel(mode)}',
+                                    style: GoogleFonts.cairo(color: const Color(0xFFD2A8FF), fontSize: 11),
+                                  ),
+                                ],
                                 const SizedBox(height: 4),
                                 Row(
                                   children: [
@@ -5698,6 +6231,16 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                                 ),
                               ],
                             ),
+                          ),
+                          IconButton(
+                            icon: Icon(
+                              isOn ? Icons.power_settings_new : Icons.bolt,
+                              color: isOn ? Colors.redAccent : const Color(0xFF2ECC71),
+                            ),
+                            tooltip: isOn ? 'إيقاف الآن' : 'تنشيط الآن',
+                            onPressed: () async {
+                              await ref.read(gpioProvider.notifier).toggleGpioOutput(pin, mode: mode);
+                            },
                           ),
                           IconButton(
                             icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
@@ -5725,14 +6268,20 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     );
   }
 
-  // Add Input Mapping dialog helper
-  void _showAddInputMappingDialog(BuildContext context) {
-    final nameController = TextEditingController();
-    final pinController = TextEditingController(text: '8');
-    final fileController = TextEditingController();
-    final outPinController = TextEditingController(text: '0');
-    final outDurController = TextEditingController(text: '0');
-    final volumeController = TextEditingController(text: '20');
+  // Add/Edit Input Mapping dialog helper
+  void _showAddInputMappingDialog(BuildContext context, {int? initialPin, Map<String, dynamic>? existing}) {
+    final bool isEdit = existing != null;
+    final nameController = TextEditingController(text: existing?['name']?.toString() ?? '');
+    int selectedPin = initialPin ?? (int.tryParse(existing?['pin']?.toString() ?? '') ?? 8);
+    if (!const [8, 9, 14, 47].contains(selectedPin)) selectedPin = 8;
+    final fileController = TextEditingController(text: existing?['file']?.toString() ?? '');
+    int selectedOutPin = int.tryParse(existing?['outputPin']?.toString() ?? '') ?? 0;
+    if (!const [0, 4, 5, 6, 7, 15].contains(selectedOutPin)) selectedOutPin = 0;
+    final int existingOutDur = int.tryParse(existing?['outputDuration']?.toString() ?? '') ?? 0;
+    String selectedOutActionMode = existingOutDur > 0 ? 'pulse' : (existingOutDur == -1 ? '-1' : '0');
+    final outDurController = TextEditingController(text: existingOutDur > 0 ? existingOutDur.toString() : '5');
+    String selectedOutPattern = _sanitizeGpioMode(existing?['outputPattern']);
+    final volumeController = TextEditingController(text: (existing?['volume'] ?? 20).toString());
 
     showDialog(
       context: context,
@@ -5755,10 +6304,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
             return StatefulBuilder(
               builder: (context, setDialogState) {
+                final matchedFile = fileController.text.isEmpty ? '' : (_findMatchingFile(audioFiles, fileController.text) ?? '');
                 return AlertDialog(
                   backgroundColor: const Color(0xFF1C132E),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-                  title: Text('ربط مدخل GPIO جديد', style: GoogleFonts.cairo(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
+                  title: Text(
+                    isEdit ? 'تعديل المدخل GPIO $selectedPin' : 'ربط مدخل GPIO جديد',
+                    style: GoogleFonts.cairo(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
+                  ),
                   content: SingleChildScrollView(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
@@ -5766,12 +6319,17 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                         TextField(
                           controller: nameController,
                           style: const TextStyle(color: Colors.white),
-                          decoration: InputDecoration(hintText: 'اسم الربط/الوصف', hintStyle: GoogleFonts.cairo(color: Colors.white30)),
+                          decoration: InputDecoration(
+                            labelText: 'اسم المدخل/الوصف',
+                            labelStyle: GoogleFonts.cairo(color: Colors.white60, fontSize: 12),
+                            hintText: 'مثال: حساس المطر / زر الجرس',
+                            hintStyle: GoogleFonts.cairo(color: Colors.white30),
+                          ),
                         ),
                         const SizedBox(height: 10),
                         DropdownButtonFormField<int>(
                           dropdownColor: const Color(0xFF1C132E),
-                          value: int.tryParse(pinController.text) ?? 8,
+                          value: selectedPin,
                           style: const TextStyle(color: Colors.white),
                           decoration: const InputDecoration(labelText: 'اختر مسمار المدخل GPIO'),
                           items: const [
@@ -5781,7 +6339,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                             DropdownMenuItem<int>(value: 47, child: Text('GPIO 47 (مستشعر/زر 4)')),
                           ],
                           onChanged: (val) {
-                            pinController.text = (val ?? 8).toString();
+                            setDialogState(() {
+                              selectedPin = val ?? 8;
+                            });
                           },
                         ),
                         const SizedBox(height: 10),
@@ -5789,7 +6349,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                             ? DropdownButtonFormField<String>(
                                 dropdownColor: const Color(0xFF1C132E),
                                 isExpanded: true,
-                                value: fileController.text.isEmpty ? null : _findMatchingFile(audioFiles, fileController.text),
+                                value: matchedFile,
                                 style: const TextStyle(color: Colors.white),
                                 decoration: InputDecoration(
                                   labelText: 'ملف الصوت المرتبط (اختياري)',
@@ -5799,7 +6359,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                                 ),
                                 items: [
                                   DropdownMenuItem<String>(value: '', child: Text('لا يوجد', style: GoogleFonts.cairo(color: Colors.white54))),
-                                  ...audioFiles.map((f) => DropdownMenuItem<String>(value: f, child: Text(f))),
+                                  ...audioFiles.map((f) => DropdownMenuItem<String>(value: f, child: Text(f, overflow: TextOverflow.ellipsis))),
                                 ],
                                 onChanged: (val) {
                                   setDialogState(() {
@@ -5815,7 +6375,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                         const SizedBox(height: 10),
                         DropdownButtonFormField<int>(
                           dropdownColor: const Color(0xFF1C132E),
-                          value: int.tryParse(outPinController.text) ?? 0,
+                          value: selectedOutPin,
                           style: const TextStyle(color: Colors.white),
                           decoration: const InputDecoration(labelText: 'تحفيز مخرج مرتبط (GPIO)'),
                           items: const [
@@ -5827,16 +6387,57 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                             DropdownMenuItem<int>(value: 15, child: Text('GPIO 15')),
                           ],
                           onChanged: (val) {
-                            outPinController.text = (val ?? 0).toString();
+                            setDialogState(() {
+                              selectedOutPin = val ?? 0;
+                            });
                           },
                         ),
-                        const SizedBox(height: 10),
-                        TextField(
-                          controller: outDurController,
-                          style: const TextStyle(color: Colors.white),
-                          keyboardType: TextInputType.number,
-                          decoration: InputDecoration(hintText: 'مدة التفعيل بالثواني (0 مستمر، -1 تبديل)', hintStyle: GoogleFonts.cairo(color: Colors.white30)),
-                        ),
+                        if (selectedOutPin > 0) ...[
+                          const SizedBox(height: 10),
+                          DropdownButtonFormField<String>(
+                            dropdownColor: const Color(0xFF1C132E),
+                            isExpanded: true,
+                            value: selectedOutActionMode,
+                            style: const TextStyle(color: Colors.white),
+                            decoration: const InputDecoration(labelText: 'وضع تفعيل المخرج'),
+                            items: const [
+                              DropdownMenuItem<String>(value: '0', child: Text('مستمر طالما المدخل نشط')),
+                              DropdownMenuItem<String>(value: 'pulse', child: Text('نبضة مؤقتة بالثواني')),
+                              DropdownMenuItem<String>(value: '-1', child: Text('تبديل الحالة (Toggle)')),
+                            ],
+                            onChanged: (val) {
+                              setDialogState(() {
+                                selectedOutActionMode = val ?? '0';
+                              });
+                            },
+                          ),
+                          if (selectedOutActionMode == 'pulse') ...[
+                            const SizedBox(height: 10),
+                            TextField(
+                              controller: outDurController,
+                              style: const TextStyle(color: Colors.white),
+                              keyboardType: TextInputType.number,
+                              decoration: InputDecoration(
+                                labelText: 'مدة النبضة بالثواني',
+                                labelStyle: GoogleFonts.cairo(color: Colors.white60, fontSize: 12),
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 10),
+                          DropdownButtonFormField<String>(
+                            dropdownColor: const Color(0xFF1C132E),
+                            isExpanded: true,
+                            value: selectedOutPattern,
+                            style: const TextStyle(color: Colors.white),
+                            decoration: const InputDecoration(labelText: 'نمط تشغيل المخرج المرتبط'),
+                            items: _buildGpioModeDropdownItems(),
+                            onChanged: (val) {
+                              setDialogState(() {
+                                selectedOutPattern = val ?? 'continuous';
+                              });
+                            },
+                          ),
+                        ],
                       ],
                     ),
                   ),
@@ -5848,52 +6449,57 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                     ElevatedButton(
                       onPressed: () async {
                         final name = nameController.text.trim();
-                        final pin = int.tryParse(pinController.text) ?? 8;
                         final file = fileController.text.trim();
-                        final outPin = int.tryParse(outPinController.text) ?? 0;
-                        final outDur = int.tryParse(outDurController.text) ?? 0;
+                        final int outDur = selectedOutActionMode == 'pulse'
+                            ? (int.tryParse(outDurController.text) ?? 5).clamp(1, 3600)
+                            : (selectedOutActionMode == '-1' ? -1 : 0);
 
-                        if (name.isEmpty) return;
                         Navigator.pop(context);
 
                         final success = await ref.read(gpioProvider.notifier).addInputMapping({
-                          'name': name,
-                          'pin': pin,
+                          'name': name.isNotEmpty ? name : 'مدخل $selectedPin',
+                          'pin': selectedPin,
                           'file': file,
                           'playDuration': 0,
                           'repeatCount': 0,
-                          'outputPin': outPin,
+                          'outputPin': selectedOutPin,
                           'outputDuration': outDur,
+                          'outputPattern': selectedOutPattern,
                           'volume': int.tryParse(volumeController.text) ?? 20,
                         });
 
                         if (context.mounted) {
                           ScaffoldMessenger.of(context).showSnackBar(
                             SnackBar(
-                              content: Text(success ? 'تم ربط المدخل بنجاح' : 'فشل ربط المدخل'),
+                              content: Text(success ? 'تم حفظ المدخل بنجاح' : 'فشل حفظ المدخل'),
                               backgroundColor: success ? Colors.green : Colors.redAccent,
                             ),
                           );
                         }
                       },
                       style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF00F2FE)),
-                      child: Text('ربط', style: GoogleFonts.cairo()),
+                      child: Text('حفظ', style: GoogleFonts.cairo(color: const Color(0xFF0B1021), fontWeight: FontWeight.bold)),
                     ),
                   ],
                 );
-              }
+              },
             );
-          }
+          },
         ),
       ),
     );
   }
 
-  // Add Output Mapping dialog helper
+  // Add Output Mapping dialog helper (dropdown populated from actual scheduled alerts + system prayers!)
   void _showAddOutputMappingDialog(BuildContext context) {
-    final pinController = TextEditingController(text: '4');
-    final alertController = TextEditingController();
+    int selectedPin = 4;
+    String selectedAlertValue = '';
+    String selectedMode = 'continuous';
+    final customAlertController = TextEditingController();
     final durController = TextEditingController(text: '5');
+
+    // Ensure latest alerts are loaded
+    ref.read(alertsProvider.notifier).refresh();
 
     showDialog(
       context: context,
@@ -5901,21 +6507,59 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         textDirection: TextDirection.rtl,
         child: Consumer(
           builder: (context, ref, child) {
-            final filesState = ref.watch(filesProvider);
-            final List<String> audioFiles = [];
-            filesState.whenData((data) {
-              final list = data['files'] as List? ?? [];
-              for (var f in list) {
-                final name = f['name'] as String? ?? '';
-                final isDir = f['isDirectory'] as bool? ?? false;
-                if (!isDir && (name.endsWith('.mp3') || name.endsWith('.wav'))) {
-                  audioFiles.add(name);
+            final alertsAsync = ref.watch(alertsProvider);
+            final List<Map<String, String>> alertChoices = [];
+            final Set<String> seen = {};
+
+            alertsAsync.whenData((alertsList) {
+              for (final raw in alertsList) {
+                if (raw is! Map) continue;
+                final String name = (raw['name'] ?? '').toString().trim();
+                final String file = (raw['file'] ?? '').toString().trim();
+                final String val = name.isNotEmpty ? name : file;
+                if (val.isEmpty || seen.contains(val)) continue;
+                seen.add(val);
+
+                final bool isRadio = file.startsWith('http://') || file.startsWith('https://');
+                final bool isPlaylist = file.contains(',');
+                final bool isEid = raw['eidOnly'] == true || raw['eidOnly'] == 1 || raw['eidOnly'] == '1';
+                final String icon = isEid ? '🎉' : isRadio ? '📻' : isPlaylist ? '🎵' : '🔔';
+
+                String meta = '';
+                if (raw['type'] == 'prayer_relative') {
+                  const pNames = ['الفجر', 'الظهر', 'العصر', 'المغرب', 'العشاء'];
+                  final pIdx = int.tryParse(raw['prayerIndex']?.toString() ?? '') ?? 0;
+                  meta = 'صلاة ${(pIdx >= 0 && pIdx < pNames.length) ? pNames[pIdx] : pIdx}';
+                } else if (raw['hour'] != null && raw['minute'] != null) {
+                  meta = '${raw['hour'].toString().padLeft(2, '0')}:${raw['minute'].toString().padLeft(2, '0')}';
                 }
+                alertChoices.add({
+                  'value': val,
+                  'label': '$icon ${name.isNotEmpty ? name : file}${meta.isNotEmpty ? ' ($meta)' : ''}',
+                });
               }
             });
 
-            if (alertController.text.isEmpty && audioFiles.isNotEmpty) {
-              alertController.text = audioFiles.first;
+            const systemAlerts = [
+              {'value': 'أذان', 'label': '🕌 جميع الأذانات (أذان)'},
+              {'value': 'أذان الفجر', 'label': '🕌 أذان الفجر'},
+              {'value': 'أذان الظهر', 'label': '🕌 أذان الظهر'},
+              {'value': 'أذان العصر', 'label': '🕌 أذان العصر'},
+              {'value': 'أذان المغرب', 'label': '🕌 أذان المغرب'},
+              {'value': 'أذان العشاء', 'label': '🕌 أذان العشاء'},
+              {'value': 'إقامة', 'label': '📣 جميع الإقامات (إقامة)'},
+              {'value': 'تنبيه المغرب', 'label': '🌇 تنبيهات قبل المغرب'},
+              {'value': '__custom__', 'label': '✏️ إدخال اسم تنبيه مخصص...'},
+            ];
+            for (final sys in systemAlerts) {
+              if (!seen.contains(sys['value'])) {
+                seen.add(sys['value']!);
+                alertChoices.add(sys);
+              }
+            }
+
+            if (selectedAlertValue.isEmpty || !seen.contains(selectedAlertValue)) {
+              selectedAlertValue = alertChoices.isNotEmpty ? alertChoices.first['value']! : '__custom__';
             }
 
             return StatefulBuilder(
@@ -5923,59 +6567,92 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                 return AlertDialog(
                   backgroundColor: const Color(0xFF1C132E),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-                  title: Text('تعيين مخرج صوت مرتبط', style: GoogleFonts.cairo(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
-                  content: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      DropdownButtonFormField<int>(
-                        dropdownColor: const Color(0xFF1C132E),
-                        value: int.tryParse(pinController.text) ?? 4,
-                        style: const TextStyle(color: Colors.white),
-                        decoration: const InputDecoration(labelText: 'مسمار الإخراج GPIO'),
-                        items: const [
-                          DropdownMenuItem<int>(value: 4, child: Text('GPIO 4')),
-                          DropdownMenuItem<int>(value: 5, child: Text('GPIO 5')),
-                          DropdownMenuItem<int>(value: 6, child: Text('GPIO 6')),
-                          DropdownMenuItem<int>(value: 7, child: Text('GPIO 7')),
-                          DropdownMenuItem<int>(value: 15, child: Text('GPIO 15')),
-                        ],
-                        onChanged: (val) {
-                          pinController.text = (val ?? 4).toString();
-                        },
-                      ),
-                      const SizedBox(height: 10),
-                      audioFiles.isNotEmpty
-                          ? DropdownButtonFormField<String>(
-                              dropdownColor: const Color(0xFF1C132E),
-                              isExpanded: true,
-                              value: audioFiles.contains(alertController.text) ? alertController.text : audioFiles.first,
-                              style: const TextStyle(color: Colors.white),
-                              decoration: InputDecoration(
-                                labelText: 'الملف الصوتي المحفز',
-                                labelStyle: GoogleFonts.cairo(color: Colors.white60, fontSize: 13),
-                                enabledBorder: const OutlineInputBorder(borderSide: BorderSide(color: Colors.white30)),
-                                focusedBorder: const OutlineInputBorder(borderSide: BorderSide(color: Color(0xFF00F2FE))),
-                              ),
-                              items: audioFiles.map((f) => DropdownMenuItem<String>(value: f, child: Text(f))).toList(),
-                              onChanged: (val) {
-                                setDialogState(() {
-                                  alertController.text = val ?? '';
-                                });
-                              },
-                            )
-                          : TextField(
-                              controller: alertController,
-                              style: const TextStyle(color: Colors.white),
-                              decoration: InputDecoration(hintText: 'يتحفز عند تشغيل هذا الملف (الاسم فقط)', hintStyle: GoogleFonts.cairo(color: Colors.white30)),
+                  title: Text('ربط مخرج تلقائي مع تنبيه', style: GoogleFonts.cairo(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
+                  content: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        DropdownButtonFormField<int>(
+                          dropdownColor: const Color(0xFF1C132E),
+                          value: selectedPin,
+                          style: const TextStyle(color: Colors.white),
+                          decoration: const InputDecoration(labelText: 'مسمار الإخراج GPIO'),
+                          items: const [
+                            DropdownMenuItem<int>(value: 4, child: Text('GPIO 4')),
+                            DropdownMenuItem<int>(value: 5, child: Text('GPIO 5')),
+                            DropdownMenuItem<int>(value: 6, child: Text('GPIO 6')),
+                            DropdownMenuItem<int>(value: 7, child: Text('GPIO 7')),
+                            DropdownMenuItem<int>(value: 15, child: Text('GPIO 15')),
+                          ],
+                          onChanged: (val) {
+                            setDialogState(() {
+                              selectedPin = val ?? 4;
+                            });
+                          },
+                        ),
+                        const SizedBox(height: 10),
+                        DropdownButtonFormField<String>(
+                          dropdownColor: const Color(0xFF1C132E),
+                          isExpanded: true,
+                          value: selectedAlertValue,
+                          style: GoogleFonts.cairo(color: Colors.white, fontSize: 13),
+                          decoration: InputDecoration(
+                            labelText: 'اسم التنبيه المرتبط (من التنبيهات الفعلية)',
+                            labelStyle: GoogleFonts.cairo(color: Colors.white60, fontSize: 12),
+                            enabledBorder: const OutlineInputBorder(borderSide: BorderSide(color: Colors.white30)),
+                            focusedBorder: const OutlineInputBorder(borderSide: BorderSide(color: Color(0xFF00F2FE))),
+                          ),
+                          items: alertChoices
+                              .map((c) => DropdownMenuItem<String>(
+                                    value: c['value'],
+                                    child: Text(c['label']!, overflow: TextOverflow.ellipsis),
+                                  ))
+                              .toList(),
+                          onChanged: (val) {
+                            setDialogState(() {
+                              selectedAlertValue = val ?? alertChoices.first['value']!;
+                            });
+                          },
+                        ),
+                        if (selectedAlertValue == '__custom__') ...[
+                          const SizedBox(height: 10),
+                          TextField(
+                            controller: customAlertController,
+                            style: const TextStyle(color: Colors.white),
+                            decoration: InputDecoration(
+                              hintText: 'اكتب اسم التنبيه أو الملف...',
+                              hintStyle: GoogleFonts.cairo(color: Colors.white30),
                             ),
-                      const SizedBox(height: 10),
-                      TextField(
-                        controller: durController,
-                        style: const TextStyle(color: Colors.white),
-                        keyboardType: TextInputType.number,
-                        decoration: InputDecoration(hintText: 'المدة بالثواني', hintStyle: GoogleFonts.cairo(color: Colors.white30)),
-                      ),
-                    ],
+                          ),
+                        ],
+                        const SizedBox(height: 10),
+                        DropdownButtonFormField<String>(
+                          dropdownColor: const Color(0xFF1C132E),
+                          isExpanded: true,
+                          value: selectedMode,
+                          style: GoogleFonts.cairo(color: Colors.white, fontSize: 13),
+                          decoration: const InputDecoration(labelText: 'نمط تشغيل المخرج'),
+                          items: _buildGpioModeDropdownItems(),
+                          onChanged: (val) {
+                            setDialogState(() {
+                              selectedMode = val ?? 'continuous';
+                            });
+                          },
+                        ),
+                        const SizedBox(height: 10),
+                        TextField(
+                          controller: durController,
+                          style: const TextStyle(color: Colors.white),
+                          keyboardType: TextInputType.number,
+                          decoration: InputDecoration(
+                            labelText: 'المدة بالثواني',
+                            labelStyle: GoogleFonts.cairo(color: Colors.white60, fontSize: 12),
+                            hintText: '5',
+                            hintStyle: GoogleFonts.cairo(color: Colors.white30),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                   actions: [
                     TextButton(
@@ -5984,31 +6661,37 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                     ),
                     ElevatedButton(
                       onPressed: () async {
-                        final pin = int.tryParse(pinController.text) ?? 4;
-                        final alert = alertController.text.trim();
-                        final dur = int.tryParse(durController.text) ?? 5;
+                        final alert = selectedAlertValue == '__custom__'
+                            ? customAlertController.text.trim()
+                            : selectedAlertValue.trim();
+                        final dur = (int.tryParse(durController.text) ?? 5).clamp(1, 3600);
 
                         if (alert.isEmpty) return;
                         Navigator.pop(context);
 
-                        final success = await ref.read(gpioProvider.notifier).addOutputMapping(pin, alert, dur);
+                        final success = await ref.read(gpioProvider.notifier).addOutputMapping(
+                          selectedPin,
+                          alert,
+                          dur,
+                          mode: selectedMode,
+                        );
                         if (context.mounted) {
                           ScaffoldMessenger.of(context).showSnackBar(
                             SnackBar(
-                              content: Text(success ? 'تم تعيين المخرج بنجاح' : 'فشل تعيين المخرج'),
+                              content: Text(success ? 'تم ربط المخرج بالتنبيه بنجاح' : 'فشل ربط المخرج'),
                               backgroundColor: success ? Colors.green : Colors.redAccent,
                             ),
                           );
                         }
                       },
                       style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF00F2FE)),
-                      child: Text('تعيين', style: GoogleFonts.cairo()),
+                      child: Text('حفظ', style: GoogleFonts.cairo(color: const Color(0xFF0B1021), fontWeight: FontWeight.bold)),
                     ),
                   ],
                 );
-              }
+              },
             );
-          }
+          },
         ),
       ),
     );
@@ -6016,151 +6699,176 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
   // Add GPIO Schedule dialog helper
   void _showAddGpioScheduleDialog(BuildContext context, Map<String, dynamic>? sched, int index) {
-    final nameController = TextEditingController();
-    final pinController = TextEditingController(text: '4');
-    final stateController = TextEditingController(text: '1'); // 1 = HIGH, 0 = LOW
-    final startHController = TextEditingController(text: '0');
-    final startMController = TextEditingController(text: '0');
-    final endHController = TextEditingController(text: '0');
-    final endMController = TextEditingController(text: '0');
+    final nameController = TextEditingController(text: sched?['name']?.toString() ?? '');
+    int selectedPin = int.tryParse(sched?['pin']?.toString() ?? '') ?? 4;
+    if (!const [4, 5, 6, 7, 15].contains(selectedPin)) selectedPin = 4;
+    int selectedState = (sched?['state'] == false) ? 0 : 1;
+    String selectedMode = _sanitizeGpioMode(sched?['mode']);
+    final startHController = TextEditingController(text: (sched?['startHour'] ?? 0).toString());
+    final startMController = TextEditingController(text: (sched?['startMin'] ?? 0).toString());
+    final endHController = TextEditingController(text: (sched?['endHour'] ?? 0).toString());
+    final endMController = TextEditingController(text: (sched?['endMin'] ?? 0).toString());
 
     showDialog(
       context: context,
       builder: (context) => Directionality(
         textDirection: TextDirection.rtl,
-        child: AlertDialog(
-          backgroundColor: const Color(0xFF1C132E),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: Text('إضافة جدول مخرج مجدول', style: GoogleFonts.cairo(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: nameController,
-                  style: const TextStyle(color: Colors.white),
-                  decoration: InputDecoration(hintText: 'اسم الجدول/الوصف', hintStyle: GoogleFonts.cairo(color: Colors.white30)),
-                ),
-                const SizedBox(height: 10),
-                DropdownButtonFormField<int>(
-                  dropdownColor: const Color(0xFF1C132E),
-                  value: 4,
-                  style: const TextStyle(color: Colors.white),
-                  decoration: const InputDecoration(labelText: 'مسمار الإخراج GPIO'),
-                  items: const [
-                    DropdownMenuItem<int>(value: 4, child: Text('GPIO 4')),
-                    DropdownMenuItem<int>(value: 5, child: Text('GPIO 5')),
-                    DropdownMenuItem<int>(value: 6, child: Text('GPIO 6')),
-                    DropdownMenuItem<int>(value: 7, child: Text('GPIO 7')),
-                    DropdownMenuItem<int>(value: 15, child: Text('GPIO 15')),
-                  ],
-                  onChanged: (val) {
-                    pinController.text = (val ?? 4).toString();
-                  },
-                ),
-                const SizedBox(height: 10),
-                DropdownButtonFormField<int>(
-                  dropdownColor: const Color(0xFF1C132E),
-                  value: 1,
-                  style: const TextStyle(color: Colors.white),
-                  decoration: const InputDecoration(labelText: 'حالة التفعيل للمنفذ'),
-                  items: const [
-                    DropdownMenuItem<int>(value: 1, child: Text('تفعيل (HIGH)')),
-                    DropdownMenuItem<int>(value: 0, child: Text('إيقاف (LOW)')),
-                  ],
-                  onChanged: (val) {
-                    stateController.text = (val ?? 1).toString();
-                  },
-                ),
-                const SizedBox(height: 10),
-                Row(
+        child: StatefulBuilder(
+          builder: (context, setDialogState) {
+            return AlertDialog(
+              backgroundColor: const Color(0xFF1C132E),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+              title: Text('إضافة جدول مخرج مجدول', style: GoogleFonts.cairo(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    Expanded(
-                      child: TextField(
-                        controller: startHController,
-                        style: const TextStyle(color: Colors.white),
-                        keyboardType: TextInputType.number,
-                        decoration: InputDecoration(labelText: 'ساعة البدء', labelStyle: GoogleFonts.cairo(color: Colors.white30, fontSize: 12)),
-                      ),
+                    TextField(
+                      controller: nameController,
+                      style: const TextStyle(color: Colors.white),
+                      decoration: InputDecoration(hintText: 'اسم الجدول/الوصف', hintStyle: GoogleFonts.cairo(color: Colors.white30)),
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: TextField(
-                        controller: startMController,
-                        style: const TextStyle(color: Colors.white),
-                        keyboardType: TextInputType.number,
-                        decoration: InputDecoration(labelText: 'دقيقة البدء', labelStyle: GoogleFonts.cairo(color: Colors.white30, fontSize: 12)),
+                    const SizedBox(height: 10),
+                    DropdownButtonFormField<int>(
+                      dropdownColor: const Color(0xFF1C132E),
+                      value: selectedPin,
+                      style: const TextStyle(color: Colors.white),
+                      decoration: const InputDecoration(labelText: 'مسمار الإخراج GPIO'),
+                      items: const [
+                        DropdownMenuItem<int>(value: 4, child: Text('GPIO 4')),
+                        DropdownMenuItem<int>(value: 5, child: Text('GPIO 5')),
+                        DropdownMenuItem<int>(value: 6, child: Text('GPIO 6')),
+                        DropdownMenuItem<int>(value: 7, child: Text('GPIO 7')),
+                        DropdownMenuItem<int>(value: 15, child: Text('GPIO 15')),
+                      ],
+                      onChanged: (val) {
+                        setDialogState(() {
+                          selectedPin = val ?? 4;
+                        });
+                      },
+                    ),
+                    const SizedBox(height: 10),
+                    DropdownButtonFormField<int>(
+                      dropdownColor: const Color(0xFF1C132E),
+                      value: selectedState,
+                      style: const TextStyle(color: Colors.white),
+                      decoration: const InputDecoration(labelText: 'حالة التفعيل للمنفذ'),
+                      items: const [
+                        DropdownMenuItem<int>(value: 1, child: Text('تفعيل (HIGH)')),
+                        DropdownMenuItem<int>(value: 0, child: Text('إيقاف (LOW)')),
+                      ],
+                      onChanged: (val) {
+                        setDialogState(() {
+                          selectedState = val ?? 1;
+                        });
+                      },
+                    ),
+                    if (selectedState == 1) ...[
+                      const SizedBox(height: 10),
+                      DropdownButtonFormField<String>(
+                        dropdownColor: const Color(0xFF1C132E),
+                        isExpanded: true,
+                        value: selectedMode,
+                        style: GoogleFonts.cairo(color: Colors.white, fontSize: 13),
+                        decoration: const InputDecoration(labelText: 'نمط تشغيل المخرج'),
+                        items: _buildGpioModeDropdownItems(),
+                        onChanged: (val) {
+                          setDialogState(() {
+                            selectedMode = val ?? 'continuous';
+                          });
+                        },
                       ),
+                    ],
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: startHController,
+                            style: const TextStyle(color: Colors.white),
+                            keyboardType: TextInputType.number,
+                            decoration: InputDecoration(labelText: 'ساعة البدء', labelStyle: GoogleFonts.cairo(color: Colors.white30, fontSize: 12)),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: TextField(
+                            controller: startMController,
+                            style: const TextStyle(color: Colors.white),
+                            keyboardType: TextInputType.number,
+                            decoration: InputDecoration(labelText: 'دقيقة البدء', labelStyle: GoogleFonts.cairo(color: Colors.white30, fontSize: 12)),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: endHController,
+                            style: const TextStyle(color: Colors.white),
+                            keyboardType: TextInputType.number,
+                            decoration: InputDecoration(labelText: 'ساعة الانتهاء', labelStyle: GoogleFonts.cairo(color: Colors.white30, fontSize: 12)),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: TextField(
+                            controller: endMController,
+                            style: const TextStyle(color: Colors.white),
+                            keyboardType: TextInputType.number,
+                            decoration: InputDecoration(labelText: 'دقيقة الانتهاء', labelStyle: GoogleFonts.cairo(color: Colors.white30, fontSize: 12)),
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: endHController,
-                        style: const TextStyle(color: Colors.white),
-                        keyboardType: TextInputType.number,
-                        decoration: InputDecoration(labelText: 'ساعة الانتهاء', labelStyle: GoogleFonts.cairo(color: Colors.white30, fontSize: 12)),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: TextField(
-                        controller: endMController,
-                        style: const TextStyle(color: Colors.white),
-                        keyboardType: TextInputType.number,
-                        decoration: InputDecoration(labelText: 'دقيقة الانتهاء', labelStyle: GoogleFonts.cairo(color: Colors.white30, fontSize: 12)),
-                      ),
-                    ),
-                  ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: Text('إلغاء', style: GoogleFonts.cairo(color: Colors.grey)),
+                ),
+                ElevatedButton(
+                  onPressed: () async {
+                    final name = nameController.text.trim();
+                    final startH = int.tryParse(startHController.text) ?? 0;
+                    final startM = int.tryParse(startMController.text) ?? 0;
+                    final endH = int.tryParse(endHController.text) ?? 0;
+                    final endM = int.tryParse(endMController.text) ?? 0;
+
+                    if (name.isEmpty) return;
+                    Navigator.pop(context);
+
+                    final success = await ref.read(gpioProvider.notifier).addGpioSchedule({
+                      'name': name,
+                      'pin': selectedPin,
+                      'state': selectedState == 1,
+                      'mode': selectedMode,
+                      'type': 'daily',
+                      'startHour': startH,
+                      'startMin': startM,
+                      'endHour': endH,
+                      'endMin': endM,
+                    }, index);
+
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text(success ? 'تم حفظ الجدول المجدول بنجاح' : 'فشل حفظ الجدول المجدول'),
+                          backgroundColor: success ? Colors.green : Colors.redAccent,
+                        ),
+                      );
+                    }
+                  },
+                  style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF00F2FE)),
+                  child: Text('حفظ', style: GoogleFonts.cairo(color: const Color(0xFF0B1021), fontWeight: FontWeight.bold)),
                 ),
               ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: Text('إلغاء', style: GoogleFonts.cairo(color: Colors.grey)),
-            ),
-            ElevatedButton(
-              onPressed: () async {
-                final name = nameController.text.trim();
-                final pin = int.tryParse(pinController.text) ?? 4;
-                final state = stateController.text == '1';
-                final startH = int.tryParse(startHController.text) ?? 0;
-                final startM = int.tryParse(startMController.text) ?? 0;
-                final endH = int.tryParse(endHController.text) ?? 0;
-                final endM = int.tryParse(endMController.text) ?? 0;
-
-                if (name.isEmpty) return;
-                Navigator.pop(context);
-
-                final success = await ref.read(gpioProvider.notifier).addGpioSchedule({
-                  'name': name,
-                  'pin': pin,
-                  'state': state,
-                  'type': 'daily',
-                  'startHour': startH,
-                  'startMin': startM,
-                  'endHour': endH,
-                  'endMin': endM,
-                }, index);
-
-                if (context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text(success ? 'تم حفظ الجدول المجدول بنجاح' : 'فشل حفظ الجدول المجدول'),
-                      backgroundColor: success ? Colors.green : Colors.redAccent,
-                    ),
-                  );
-                }
-              },
-              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF00F2FE)),
-              child: Text('حفظ', style: GoogleFonts.cairo()),
-            ),
-          ],
+            );
+          },
         ),
       ),
     );

@@ -602,7 +602,14 @@ final alertsProvider = StateNotifierProvider<AlertsStateNotifier, AsyncValue<Lis
 class GpioStateModel {
   final Map<String, dynamic> mappings;
   final List<dynamic> schedules;
-  GpioStateModel({this.mappings = const {}, this.schedules = const []});
+  final List<dynamic> outputStates;
+  final List<dynamic> inputStates;
+  GpioStateModel({
+    this.mappings = const {},
+    this.schedules = const [],
+    this.outputStates = const [],
+    this.inputStates = const [],
+  });
 }
 
 class GpioStateNotifier extends StateNotifier<AsyncValue<GpioStateModel>> {
@@ -615,10 +622,21 @@ class GpioStateNotifier extends StateNotifier<AsyncValue<GpioStateModel>> {
 
   Future<void> refresh() async {
     try {
-      final mappings = await _api.getGpioMappings();
-      final schedules = await _api.getGpioSchedules();
+      final batch1 = await Future.wait([
+        _api.getGpioMappings(),
+        _api.getGpioSchedules(),
+      ]);
+      final batch2 = await Future.wait([
+        _api.getGpioOutputStates(),
+        _api.getGpioInputStates(),
+      ]);
       if (mounted) {
-        state = AsyncValue.data(GpioStateModel(mappings: mappings, schedules: schedules));
+        state = AsyncValue.data(GpioStateModel(
+          mappings: batch1[0] as Map<String, dynamic>,
+          schedules: batch1[1] as List<dynamic>,
+          outputStates: batch2[0],
+          inputStates: batch2[1],
+        ));
       }
     } catch (e, stack) {
       if (mounted) {
@@ -643,12 +661,41 @@ class GpioStateNotifier extends StateNotifier<AsyncValue<GpioStateModel>> {
     return success;
   }
 
-  Future<bool> addOutputMapping(int pin, String alertFile, int durationSec) async {
-    final success = await _api.addOutputMapping(pin, alertFile, durationSec);
+  Future<bool> addOutputMapping(int pin, String alertFile, int durationSec, {String mode = 'continuous'}) async {
+    final success = await _api.addOutputMapping(pin, alertFile, durationSec, mode: mode);
     if (success) {
       await refresh();
     }
     return success;
+  }
+
+  Future<bool> deleteOutputMapping(int pin) async {
+    final success = await _api.deleteOutputMapping(pin);
+    if (success) {
+      await refresh();
+    }
+    return success;
+  }
+
+  Future<Map<String, dynamic>> toggleGpioOutput(
+    int pin, {
+    bool? state,
+    String? mode,
+    int? duration,
+  }) async {
+    final res = await _api.toggleGpioOutput(pin, state: state, mode: mode, duration: duration);
+    if (res['ok'] == true) {
+      await refresh();
+    }
+    return res;
+  }
+
+  Future<Map<String, dynamic>> triggerGpioInput(int pin) async {
+    final res = await _api.triggerGpioInput(pin);
+    if (res['ok'] == true) {
+      await refresh();
+    }
+    return res;
   }
 
   Future<bool> addGpioSchedule(Map<String, dynamic> entry, int index) async {

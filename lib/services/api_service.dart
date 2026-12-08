@@ -688,11 +688,11 @@ class ApiService {
     }
   }
 
-  Future<bool> addOutputMapping(int pin, String alertFile, int durationSec) async {
+  Future<bool> addOutputMapping(int pin, String alertFile, int durationSec, {String mode = 'continuous'}) async {
     try {
       final response = await _dio.post(
         '/api/gpio/output',
-        data: 'pin=$pin&alert=${Uri.encodeComponent(alertFile)}&duration=$durationSec',
+        data: 'pin=$pin&alert=${Uri.encodeComponent(alertFile)}&duration=$durationSec&mode=${Uri.encodeComponent(mode)}',
         options: Options(
           headers: {
             'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
@@ -704,6 +704,94 @@ class ApiService {
     } catch (e) {
       debugPrint('Error adding output mapping: $e');
       return false;
+    }
+  }
+
+  Future<bool> deleteOutputMapping(int pin) async {
+    try {
+      final response = await _dio.post(
+        '/api/gpio/output/delete',
+        data: 'pin=$pin',
+        options: Options(
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          },
+        ),
+      );
+      final data = response.data is String ? jsonDecode(response.data) : response.data;
+      return data['ok'] == true;
+    } catch (e) {
+      debugPrint('Error deleting output mapping: $e');
+      return false;
+    }
+  }
+
+  Future<List<dynamic>> getGpioOutputStates() async {
+    try {
+      final response = await _dio.get('/api/gpio/states');
+      final data = response.data is String ? jsonDecode(response.data) : response.data;
+      return data is List ? data : [];
+    } catch (e) {
+      debugPrint('Error getting GPIO output states: $e');
+      return [];
+    }
+  }
+
+  Future<Map<String, dynamic>> toggleGpioOutput(
+    int pin, {
+    bool? state,
+    String? mode,
+    int? duration,
+  }) async {
+    try {
+      final parts = <String>['pin=$pin'];
+      if (state != null) parts.add('state=${state ? 1 : 0}');
+      if (mode != null && mode.isNotEmpty) parts.add('mode=${Uri.encodeComponent(mode)}');
+      if (duration != null && duration > 0) parts.add('duration=$duration');
+      final response = await _dio.post(
+        '/api/gpio/toggle',
+        data: parts.join('&'),
+        options: Options(
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          },
+        ),
+      );
+      final data = response.data is String ? jsonDecode(response.data) : response.data;
+      return data is Map<String, dynamic> ? data : {'ok': false};
+    } catch (e) {
+      debugPrint('Error toggling GPIO output: $e');
+      return {'ok': false, 'error': e.toString()};
+    }
+  }
+
+  Future<List<dynamic>> getGpioInputStates() async {
+    try {
+      final response = await _dio.get('/api/gpio/inputs/states');
+      final data = response.data is String ? jsonDecode(response.data) : response.data;
+      return data is List ? data : [];
+    } catch (e) {
+      debugPrint('Error getting GPIO input states: $e');
+      return [];
+    }
+  }
+
+  Future<Map<String, dynamic>> triggerGpioInput(int pin) async {
+    try {
+      final response = await _dio.post(
+        '/api/gpio/input/trigger',
+        data: 'pin=$pin',
+        options: Options(
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          },
+        ),
+      );
+      final data = response.data is String ? jsonDecode(response.data) : response.data;
+      return data is Map<String, dynamic> ? data : {'ok': false};
+    } catch (e) {
+      debugPrint('Error triggering GPIO input: $e');
+      return {'ok': false, 'error': e.toString()};
     }
   }
 
