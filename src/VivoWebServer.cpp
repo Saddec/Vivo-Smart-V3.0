@@ -73,6 +73,7 @@ static void wifiConnectTask(void *pvParameters) {
         WiFi.config(ip, gateway, subnet, dns, gateway);
     }
 
+    WiFi.setSleep(false);
     WiFi.begin(wifiConnectSsid.c_str(), wifiConnectPass.c_str());
     WiFi.enableIpV6();
     wifiConnectPending = false;
@@ -1003,15 +1004,11 @@ void startWebServer() {
         Serial.println("LittleFS Mount Failed");
         return;
     }
-    // Remove stale pre-compressed .gz duplicates so LittleFS always serves the latest index.html/script.js/style.css
-    if (LittleFS.exists("/index.html") && LittleFS.exists("/index.html.gz")) LittleFS.remove("/index.html.gz");
-    if (LittleFS.exists("/script.js") && LittleFS.exists("/script.js.gz")) LittleFS.remove("/script.js.gz");
-    if (LittleFS.exists("/style.css") && LittleFS.exists("/style.css.gz")) LittleFS.remove("/style.css.gz");
-
     DefaultHeaders::Instance().addHeader("Access-Control-Allow-Origin", "*");
     DefaultHeaders::Instance().addHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, DELETE");
     DefaultHeaders::Instance().addHeader("Access-Control-Allow-Headers", "*");
     DefaultHeaders::Instance().addHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    DefaultHeaders::Instance().addHeader("Connection", "close");
 
     server.serveStatic("/", LittleFS, "/").setDefaultFile("index.html");
 

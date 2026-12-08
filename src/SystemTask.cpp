@@ -13,6 +13,11 @@
 #include "EventLogger.h"
 #include "PresenceManager.h"
 #include <WiFi.h>
+#include <WiFiUdp.h>
+#include <esp_wifi.h>
+#include <lwip/etharp.h>
+#include <lwip/tcpip.h>
+#include <lwip/netif.h>
 #include <esp_netif.h>
 #include <lwip/dns.h>
 #include <lwip/ip_addr.h>
@@ -194,11 +199,15 @@ void setupWiFi() {
 
     setLedState(LED_WIFI_CONNECTING);
     LOG_WF("WIFI", "Connecting to SSID: %s", ssid.c_str());
+    WiFi.setSleep(false);
+    esp_wifi_set_ps(WIFI_PS_NONE);
     WiFi.begin(ssid.c_str(), pass.c_str());
     WiFi.enableIpV6();
     int tries = 0;
     while (WiFi.status() != WL_CONNECTED && tries < 30) { vTaskDelay(500 / portTICK_PERIOD_MS); tries++; }
     if (WiFi.status() == WL_CONNECTED) {
+        WiFi.setSleep(false);
+        esp_wifi_set_ps(WIFI_PS_NONE);
         WiFi.enableIpV6();
         configureIPv6DnsBackup();
         setLedState(LED_WIFI_OK);
@@ -230,11 +239,68 @@ void maintainWiFi() {
             lastHardReconnect = 0;
             apStaTryActive = false;
             WiFi.setAutoReconnect(true);
+            WiFi.setSleep(false);
+            esp_wifi_set_ps(WIFI_PS_NONE);
             WiFi.enableIpV6();
             configureIPv6DnsBackup();
             setLedState(LED_WIFI_OK);
             LOG_WF("WIFI", "WiFi reconnected. IP: %s", WiFi.localIP().toString().c_str());
             syncTimeFromNTP();
+        }
+
+        // Gateway keepalive + Zombie-WiFi self-healing watchdog (every 60s when audio is idle)
+        static unsigned long lastGwKeepaliveMs = 0;
+        static uint8_t gwFailStreak = 0;
+        if (nowMs - wifiConnectedAt >= 30000 && (lastGwKeepaliveMs == 0 || nowMs - lastGwKeepaliveMs >= 60000)) {
+            if (audioManager.getState() == AUDIO_IDLE) {
+                lastGwKeepaliveMs = nowMs;
+                IPAddress gw = WiFi.gatewayIP();
+                if (gw != IPAddress(0,0,0,0)) {
+                    // Send a tiny UDP packet via lwIP socket layer to keep router association & ARP fresh
+                    WiFiUDP kaUdp;
+                    if (kaUdp.begin(0)) {
+                        kaUdp.beginPacket(gw, 9);
+                        kaUdp.write(0);
+                        kaUdp.endPacket();
+                        kaUdp.stop();
+                    }
+                    vTaskDelay(pdMS_TO_TICKS(120));
+
+                    bool gwReachable = false;
+                    ip4_addr_t gw4;
+                    gw4.addr = (uint32_t)gw;
+#ifdef LOCK_TCPIP_CORE
+                    LOCK_TCPIP_CORE();
+#endif
+                    if (netif_default != nullptr) {
+                        struct eth_addr *eth_ret = nullptr;
+                        const ip4_addr_t *ip_ret = nullptr;
+                        gwReachable = (etharp_find_addr(netif_default, &gw4, &eth_ret, &ip_ret) >= 0 && eth_ret != nullptr);
+                    }
+#ifdef LOCK_TCPIP_CORE
+                    UNLOCK_TCPIP_CORE();
+#endif
+                    if (gwReachable) {
+                        gwFailStreak = 0;
+                    } else {
+                        gwFailStreak++;
+                        LOG_W("WIFI", "Gateway %s unreachable in ARP check (%u/3)", gw.toString().c_str(), gwFailStreak);
+                        if (gwFailStreak >= 3) {
+                            gwFailStreak = 0;
+                            LOG_W("WIFI", "Zombie WiFi detected (gateway unreachable). Forcing clean WiFi reconnect...");
+                            WiFi.disconnect(false);
+                            vTaskDelay(pdMS_TO_TICKS(250));
+                            WiFi.setSleep(false);
+                            esp_wifi_set_ps(WIFI_PS_NONE);
+                            WiFi.reconnect();
+                            lastWifiConnected = false;
+                            wifiDisconnectedAt = millis();
+                            lastReconnectAttempt = millis();
+                            return;
+                        }
+                    }
+                }
+            }
         }
 
         if (setupApActive && nowMs - wifiConnectedAt >= apDisableStableMs) {

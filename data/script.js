@@ -51,26 +51,30 @@ function safeAttr(value) {
   return safeText(value).replace(/`/g, '&#96;');
 }
 
-function apiGet(url, fallback = {}, retries = 3) {
+function apiGet(url, fallback = {}, retries = 2, timeoutMs = 6000) {
   const headers = {};
   if (appState.sessionToken) {
     headers['X-Session-Token'] = appState.sessionToken;
   }
-  return fetch(url, { headers })
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  return fetch(url, { headers, signal: controller ? controller.signal : undefined })
     .then((response) => {
+      if (timer) clearTimeout(timer);
       if (!response.ok) throw new Error(`${response.status} ${url}`);
       return response.json();
     })
     .catch((err) => {
+      if (timer) clearTimeout(timer);
       console.warn('GET failed:', url, err);
       if (retries > 0) {
-        return new Promise((r) => setTimeout(r, 2000)).then(() => apiGet(url, fallback, retries - 1));
+        return new Promise((r) => setTimeout(r, 1500)).then(() => apiGet(url, fallback, retries - 1, timeoutMs));
       }
       return fallback;
     });
 }
 
-function apiPost(url, data = {}) {
+function apiPost(url, data = {}, timeoutMs = 8000) {
   let body;
   if (data instanceof URLSearchParams) {
     body = new URLSearchParams(data);
@@ -84,17 +88,24 @@ function apiPost(url, data = {}) {
   if (appState.sessionToken) {
     headers['X-Session-Token'] = appState.sessionToken;
   }
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   return fetch(url, {
     method: 'POST',
     headers: headers,
-    body: body
+    body: body,
+    signal: controller ? controller.signal : undefined
   }).then((response) => {
+    if (timer) clearTimeout(timer);
     if (response.status === 401) {
       doLogout();
       throw new Error(`unauthorized ${url}`);
     }
     if (!response.ok) throw new Error(`${response.status} ${url}`);
     return response.json().catch(() => ({}));
+  }).catch((err) => {
+    if (timer) clearTimeout(timer);
+    throw err;
   });
 }
 
@@ -327,9 +338,9 @@ function initDashboard() {
     populateGpioPins,
     loadDDNS
   ];
-  startupJobs.forEach((job, index) => setTimeout(job, 150 + (index * 180)));
-  setTimeout(loadCsvStatus, 1200);
-  setTimeout(loadFileList, 3000);
+  startupJobs.forEach((job, index) => setTimeout(job, 200 + (index * 260)));
+  setTimeout(loadCsvStatus, 1800);
+  setTimeout(loadFileList, 3800);
 
   // Periodic background time sync every 10 minutes
   if (!window._periodicTimeSyncTimer) {
@@ -372,13 +383,16 @@ function updateClock(data) {
   }
 }
 
+let statusFetchInFlight = false;
 function fetchStatus() {
+  if (statusFetchInFlight) return;
+  statusFetchInFlight = true;
   const isUserActive = (Date.now() - (appState.lastUserInteraction || 0)) < 60000;
   let url = `/api/status?active=${isUserActive ? '1' : '0'}`;
   if (appState.sessionToken) {
     url += `&token=${encodeURIComponent(appState.sessionToken)}`;
   }
-  apiGet(url, {}).then((data) => {
+  apiGet(url, {}, 0, 5000).then((data) => {
     if (appState.sessionToken && data.authenticated === false) {
       doLogout();
       return;
@@ -501,6 +515,8 @@ function fetchStatus() {
       if ($('dashTrackPosition')) $('dashTrackPosition').textContent = '00:00';
       if ($('dashTrackProgress')) $('dashTrackProgress').value = 0;
     }
+  }).finally(() => {
+    statusFetchInFlight = false;
   });
 }
 
@@ -3807,7 +3823,7 @@ document.addEventListener('DOMContentLoaded', () => {
       prayerFetchCounter++;
       if (!calendarDownloadActive && prayerFetchCounter % 6 === 0 && appState.activeTab === 'dashboard') fetchPrayerTimes();
     }
-  }, 3000);
+  }, 4000);
 });
 
 function togglePasswordVisibility(inputId, iconId) {

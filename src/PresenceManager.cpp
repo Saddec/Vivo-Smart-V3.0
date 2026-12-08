@@ -14,8 +14,58 @@
 #include <lwip/etharp.h>
 #include <lwip/ip4_addr.h>
 #include <lwip/netif.h>
+#include <lwip/tcpip.h>
 #include <vector>
 #include <algorithm>
+
+// Thread-safe lwIP ARP helpers (always lock TCPIP core to prevent lwIP corruption/freeze)
+struct SafeArpEntry {
+    uint32_t ip;
+    uint8_t mac[6];
+};
+
+static bool safeArpFindMac(IPAddress targetIp, uint8_t outMac[6]) {
+    if (targetIp == IPAddress(0,0,0,0)) return false;
+    ip4_addr_t ip4;
+    ip4.addr = (uint32_t)targetIp;
+    bool found = false;
+#ifdef LOCK_TCPIP_CORE
+    LOCK_TCPIP_CORE();
+#endif
+    if (netif_default != nullptr) {
+        struct eth_addr *eth_ret = nullptr;
+        const ip4_addr_t *ip_ret = nullptr;
+        if (etharp_find_addr(netif_default, &ip4, &eth_ret, &ip_ret) >= 0 && eth_ret != nullptr) {
+            memcpy(outMac, eth_ret->addr, 6);
+            found = true;
+        }
+    }
+#ifdef LOCK_TCPIP_CORE
+    UNLOCK_TCPIP_CORE();
+#endif
+    return found;
+}
+
+static void safeArpSnapshot(std::vector<SafeArpEntry>& outEntries) {
+    outEntries.clear();
+#ifdef LOCK_TCPIP_CORE
+    LOCK_TCPIP_CORE();
+#endif
+    for (size_t slot = 0; slot < ARP_TABLE_SIZE; slot++) {
+        ip4_addr_t *entryIp = nullptr;
+        struct netif *entryNif = nullptr;
+        struct eth_addr *entryEth = nullptr;
+        if (etharp_get_entry(slot, &entryIp, &entryNif, &entryEth) == 1 && entryIp && entryEth) {
+            SafeArpEntry e;
+            e.ip = entryIp->addr;
+            memcpy(e.mac, entryEth->addr, 6);
+            outEntries.push_back(e);
+        }
+    }
+#ifdef LOCK_TCPIP_CORE
+    UNLOCK_TCPIP_CORE();
+#endif
+}
 
 static PresenceConfig currentConfig;
 static unsigned long lastScanTime = 0;
@@ -551,14 +601,10 @@ String scanNetworkDevicesJson() {
         DiscoveredNetworkDevice gwDev;
         gwDev.ip = gwIp.toString();
         char gwMacStr[18] = "";
-        ip4_addr_t gwIp4;
-        gwIp4.addr = (uint32_t)gwIp;
-        struct eth_addr *eth_ret = nullptr;
-        const ip4_addr_t *ip_ret = nullptr;
-        if (etharp_find_addr(netif_default, &gwIp4, &eth_ret, &ip_ret) >= 0 && eth_ret != nullptr) {
+        uint8_t gwMac[6];
+        if (safeArpFindMac(gwIp, gwMac)) {
             snprintf(gwMacStr, sizeof(gwMacStr), "%02x:%02x:%02x:%02x:%02x:%02x",
-                     eth_ret->addr[0], eth_ret->addr[1], eth_ret->addr[2],
-                     eth_ret->addr[3], eth_ret->addr[4], eth_ret->addr[5]);
+                     gwMac[0], gwMac[1], gwMac[2], gwMac[3], gwMac[4], gwMac[5]);
         }
         gwDev.mac = String(gwMacStr);
         gwDev.name = "الراوتر / نقطة الاتصال (Gateway / Hotspot)";
@@ -569,31 +615,30 @@ String scanNetworkDevicesJson() {
     // 3. Subnet scan
     if (myIp != IPAddress(0,0,0,0)) {
         WiFiUDP udp;
-        udp.begin(0);
+        if (udp.begin(0)) {
+            std::vector<SafeArpEntry> arpSnap;
+            for (int i = 1; i <= 254; i += 16) {
+                int endBatch = (i + 15 <= 254) ? (i + 15) : 254;
+                for (int h = i; h <= endBatch; h++) {
+                    IPAddress pingIp(myIp[0], myIp[1], myIp[2], h);
+                    if (pingIp == myIp) continue;
+                    udp.beginPacket(pingIp, 9);
+                    udp.write(0);
+                    udp.endPacket();
+                }
+                vTaskDelay(pdMS_TO_TICKS(30));
 
-        for (int i = 1; i <= 254; i += 16) {
-            int endBatch = (i + 15 <= 254) ? (i + 15) : 254;
-            for (int h = i; h <= endBatch; h++) {
-                IPAddress pingIp(myIp[0], myIp[1], myIp[2], h);
-                if (pingIp == myIp) continue;
-                udp.beginPacket(pingIp, 9);
-                udp.write(0);
-                udp.endPacket();
-            }
-            vTaskDelay(pdMS_TO_TICKS(35));
-
-            for (size_t slot = 0; slot < ARP_TABLE_SIZE; slot++) {
-                ip4_addr_t *entryIp = nullptr;
-                struct netif *entryNif = nullptr;
-                struct eth_addr *entryEth = nullptr;
-                if (etharp_get_entry(slot, &entryIp, &entryNif, &entryEth) == 1 && entryIp && entryEth) {
+                safeArpSnapshot(arpSnap);
+                for (const auto& entry : arpSnap) {
+                    ip4_addr_t eIp;
+                    eIp.addr = entry.ip;
                     char dIp[16];
                     snprintf(dIp, sizeof(dIp), "%d.%d.%d.%d",
-                             ip4_addr1(entryIp), ip4_addr2(entryIp), ip4_addr3(entryIp), ip4_addr4(entryIp));
+                             ip4_addr1(&eIp), ip4_addr2(&eIp), ip4_addr3(&eIp), ip4_addr4(&eIp));
                     char dMac[18];
                     snprintf(dMac, sizeof(dMac), "%02x:%02x:%02x:%02x:%02x:%02x",
-                             entryEth->addr[0], entryEth->addr[1], entryEth->addr[2],
-                             entryEth->addr[3], entryEth->addr[4], entryEth->addr[5]);
+                             entry.mac[0], entry.mac[1], entry.mac[2],
+                             entry.mac[3], entry.mac[4], entry.mac[5]);
                     String sMac = String(dMac);
                     sMac.toLowerCase();
                     String sIp = String(dIp);
@@ -610,14 +655,14 @@ String scanNetworkDevicesJson() {
                         DiscoveredNetworkDevice dev;
                         dev.ip = sIp;
                         dev.mac = sMac;
-                        dev.name = getDeviceVendorName(entryEth->addr);
+                        dev.name = getDeviceVendorName(entry.mac);
                         dev.type = "sta";
                         list.push_back(dev);
                     }
                 }
             }
+            udp.stop();
         }
-        udp.stop();
     }
 
     // 4. SoftAP mode stations
@@ -807,16 +852,11 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
     }
     if (!anyUnmatched) return;
 
-    // 3. Gateway ARP check with ACTIVE refresh (prevents 5-minute lwIP ARP_MAXAGE eviction!)
-    if (gw != IPAddress(0,0,0,0) && netif_default != nullptr) {
-        ip4_addr_t gw4;
-        gw4.addr = (uint32_t)gw;
-        struct eth_addr *eth_ret = nullptr;
-        const ip4_addr_t *ip_ret = nullptr;
-
-        bool gwFound = (etharp_find_addr(netif_default, &gw4, &eth_ret, &ip_ret) >= 0 && eth_ret != nullptr);
+    // 3. Gateway ARP check with thread-safe active UDP refresh (prevents 5-minute lwIP ARP_MAXAGE eviction)
+    if (gw != IPAddress(0,0,0,0)) {
+        uint8_t gwMac[6];
+        bool gwFound = safeArpFindMac(gw, gwMac);
         if (!gwFound) {
-            etharp_request(netif_default, &gw4);
             WiFiUDP udp;
             if (udp.begin(0)) {
                 udp.beginPacket(gw, 9);
@@ -826,17 +866,14 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
             }
             for (int w = 0; w < 4 && !gwFound; w++) {
                 vTaskDelay(pdMS_TO_TICKS(40));
-                eth_ret = nullptr;
-                ip_ret = nullptr;
-                gwFound = (etharp_find_addr(netif_default, &gw4, &eth_ret, &ip_ret) >= 0 && eth_ret != nullptr);
+                gwFound = safeArpFindMac(gw, gwMac);
             }
         }
 
-        if (gwFound && eth_ret != nullptr) {
+        if (gwFound) {
             char mBuf[18];
             snprintf(mBuf, sizeof(mBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
-                     eth_ret->addr[0], eth_ret->addr[1], eth_ret->addr[2],
-                     eth_ret->addr[3], eth_ret->addr[4], eth_ret->addr[5]);
+                     gwMac[0], gwMac[1], gwMac[2], gwMac[3], gwMac[4], gwMac[5]);
             for (uint8_t d = 0; d < cfg.deviceCount; d++) {
                 if (cfg.devices[d].enabled && strcasecmp(cfg.devices[d].mac, mBuf) == 0) {
                     matchedFlags[d] = true;
@@ -848,50 +885,46 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
         }
     }
 
-    // 4. Scan current lwIP ARP table for remaining unmatched devices
-    for (size_t slot = 0; slot < ARP_TABLE_SIZE; slot++) {
-        ip4_addr_t *entryIp = nullptr;
-        struct netif *entryNif = nullptr;
-        struct eth_addr *entryEth = nullptr;
-        if (etharp_get_entry(slot, &entryIp, &entryNif, &entryEth) == 1 && entryIp && entryEth) {
-            char mBuf[18];
-            snprintf(mBuf, sizeof(mBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
-                     entryEth->addr[0], entryEth->addr[1], entryEth->addr[2],
-                     entryEth->addr[3], entryEth->addr[4], entryEth->addr[5]);
-            for (uint8_t d = 0; d < cfg.deviceCount; d++) {
-                if (cfg.devices[d].enabled && !matchedFlags[d] && strcasecmp(cfg.devices[d].mac, mBuf) == 0) {
-                    matchedFlags[d] = true;
-                    char ipBuf[16];
-                    snprintf(ipBuf, sizeof(ipBuf), "%d.%d.%d.%d",
-                             ip4_addr1(entryIp), ip4_addr2(entryIp), ip4_addr3(entryIp), ip4_addr4(entryIp));
-                    strncpy(resolvedIps[d], ipBuf, 15);
-                    resolvedIps[d][15] = '\0';
-                    IPAddress foundIp(ip4_addr1(entryIp), ip4_addr2(entryIp), ip4_addr3(entryIp), ip4_addr4(entryIp));
-                    gatewayHintFlags[d] = (foundIp == gw) ? 1 : 0;
-                }
+    // 4. Scan current lwIP ARP table safely for remaining unmatched devices
+    std::vector<SafeArpEntry> arpSnap;
+    safeArpSnapshot(arpSnap);
+    for (const auto& entry : arpSnap) {
+        char mBuf[18];
+        snprintf(mBuf, sizeof(mBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                 entry.mac[0], entry.mac[1], entry.mac[2],
+                 entry.mac[3], entry.mac[4], entry.mac[5]);
+        for (uint8_t d = 0; d < cfg.deviceCount; d++) {
+            if (cfg.devices[d].enabled && !matchedFlags[d] && strcasecmp(cfg.devices[d].mac, mBuf) == 0) {
+                matchedFlags[d] = true;
+                ip4_addr_t eIp;
+                eIp.addr = entry.ip;
+                char ipBuf[16];
+                snprintf(ipBuf, sizeof(ipBuf), "%d.%d.%d.%d",
+                         ip4_addr1(&eIp), ip4_addr2(&eIp), ip4_addr3(&eIp), ip4_addr4(&eIp));
+                strncpy(resolvedIps[d], ipBuf, 15);
+                resolvedIps[d][15] = '\0';
+                IPAddress foundIp(ip4_addr1(&eIp), ip4_addr2(&eIp), ip4_addr3(&eIp), ip4_addr4(&eIp));
+                gatewayHintFlags[d] = (foundIp == gw) ? 1 : 0;
             }
         }
     }
 
-    // 5. Active ARP/UDP probe for unmatched devices that have a known lastIp (with reply wait)
+    // 5. Thread-safe UDP ARP probe for unmatched devices that have a known lastIp (with reply wait)
     bool anyProbed = false;
-    if (netif_default != nullptr) {
+    {
         WiFiUDP udp;
         bool udpOpened = false;
         for (uint8_t d = 0; d < cfg.deviceCount; d++) {
             if (cfg.devices[d].enabled && !matchedFlags[d] && strlen(resolvedIps[d]) > 0) {
                 IPAddress tip;
                 if (tip.fromString(resolvedIps[d]) && tip != IPAddress(0,0,0,0) && tip != myIp) {
-                    ip4_addr_t tip4;
-                    tip4.addr = (uint32_t)tip;
-                    etharp_request(netif_default, &tip4);
                     if (!udpOpened) udpOpened = udp.begin(0);
                     if (udpOpened) {
                         udp.beginPacket(tip, 9);
                         udp.write(0);
                         udp.endPacket();
+                        anyProbed = true;
                     }
-                    anyProbed = true;
                 }
             }
         }
@@ -904,16 +937,13 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
                 for (uint8_t d = 0; d < cfg.deviceCount; d++) {
                     if (cfg.devices[d].enabled && !matchedFlags[d] && strlen(resolvedIps[d]) > 0) {
                         IPAddress tip;
+                        uint8_t macOut[6];
                         if (tip.fromString(resolvedIps[d])) {
-                            ip4_addr_t tip4;
-                            tip4.addr = (uint32_t)tip;
-                            struct eth_addr *eth_ret = nullptr;
-                            const ip4_addr_t *ip_ret = nullptr;
-                            if (etharp_find_addr(netif_default, &tip4, &eth_ret, &ip_ret) >= 0 && eth_ret != nullptr) {
+                            if (safeArpFindMac(tip, macOut)) {
                                 char mBuf[18];
                                 snprintf(mBuf, sizeof(mBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
-                                         eth_ret->addr[0], eth_ret->addr[1], eth_ret->addr[2],
-                                         eth_ret->addr[3], eth_ret->addr[4], eth_ret->addr[5]);
+                                         macOut[0], macOut[1], macOut[2],
+                                         macOut[3], macOut[4], macOut[5]);
                                 if (strcasecmp(cfg.devices[d].mac, mBuf) == 0) {
                                     matchedFlags[d] = true;
                                     gatewayHintFlags[d] = (tip == gw) ? 1 : 0;
@@ -947,7 +977,7 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
         }
     }
 
-    if (needSweep && myIp != IPAddress(0,0,0,0) && (lastSubnetSweepTime == 0 || (now - lastSubnetSweepTime >= 45000UL))) {
+    if (needSweep && myIp != IPAddress(0,0,0,0) && (lastSubnetSweepTime == 0 || (now - lastSubnetSweepTime >= 60000UL))) {
         lastSubnetSweepTime = now;
         WiFiUDP udp;
         if (udp.begin(0)) {
@@ -963,30 +993,28 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
                 }
                 vTaskDelay(pdMS_TO_TICKS(25));
 
-                bool stillMissing = false;
-                for (size_t slot = 0; slot < ARP_TABLE_SIZE; slot++) {
-                    ip4_addr_t *entryIp = nullptr;
-                    struct netif *entryNif = nullptr;
-                    struct eth_addr *entryEth = nullptr;
-                    if (etharp_get_entry(slot, &entryIp, &entryNif, &entryEth) == 1 && entryIp && entryEth) {
-                        char mBuf[18];
-                        snprintf(mBuf, sizeof(mBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
-                                 entryEth->addr[0], entryEth->addr[1], entryEth->addr[2],
-                                 entryEth->addr[3], entryEth->addr[4], entryEth->addr[5]);
-                        for (uint8_t d = 0; d < cfg.deviceCount; d++) {
-                            if (cfg.devices[d].enabled && !matchedFlags[d] && strcasecmp(cfg.devices[d].mac, mBuf) == 0) {
-                                matchedFlags[d] = true;
-                                char ipBuf[16];
-                                snprintf(ipBuf, sizeof(ipBuf), "%d.%d.%d.%d",
-                                         ip4_addr1(entryIp), ip4_addr2(entryIp), ip4_addr3(entryIp), ip4_addr4(entryIp));
-                                strncpy(resolvedIps[d], ipBuf, 15);
-                                resolvedIps[d][15] = '\0';
-                                IPAddress foundIp(ip4_addr1(entryIp), ip4_addr2(entryIp), ip4_addr3(entryIp), ip4_addr4(entryIp));
-                                gatewayHintFlags[d] = (foundIp == gw) ? 1 : 0;
-                            }
+                safeArpSnapshot(arpSnap);
+                for (const auto& entry : arpSnap) {
+                    char mBuf[18];
+                    snprintf(mBuf, sizeof(mBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                             entry.mac[0], entry.mac[1], entry.mac[2],
+                             entry.mac[3], entry.mac[4], entry.mac[5]);
+                    for (uint8_t d = 0; d < cfg.deviceCount; d++) {
+                        if (cfg.devices[d].enabled && !matchedFlags[d] && strcasecmp(cfg.devices[d].mac, mBuf) == 0) {
+                            matchedFlags[d] = true;
+                            ip4_addr_t eIp;
+                            eIp.addr = entry.ip;
+                            char ipBuf[16];
+                            snprintf(ipBuf, sizeof(ipBuf), "%d.%d.%d.%d",
+                                     ip4_addr1(&eIp), ip4_addr2(&eIp), ip4_addr3(&eIp), ip4_addr4(&eIp));
+                            strncpy(resolvedIps[d], ipBuf, 15);
+                            resolvedIps[d][15] = '\0';
+                            IPAddress foundIp(ip4_addr1(&eIp), ip4_addr2(&eIp), ip4_addr3(&eIp), ip4_addr4(&eIp));
+                            gatewayHintFlags[d] = (foundIp == gw) ? 1 : 0;
                         }
                     }
                 }
+                bool stillMissing = false;
                 for (uint8_t d = 0; d < cfg.deviceCount; d++) {
                     if (cfg.devices[d].enabled && !matchedFlags[d] && !cfg.devices[d].isGateway) {
                         stillMissing = true;

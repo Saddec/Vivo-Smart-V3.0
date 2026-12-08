@@ -24,7 +24,7 @@ void setup() {
     fileBufferMutex = xSemaphoreCreateMutex();
 
     xTaskCreatePinnedToCore(
-        systemTask, "SystemTask", 20480, NULL, 4, NULL, 0
+        systemTask, "SystemTask", 20480, NULL, 2, NULL, 0
     );
 
     xTaskCreatePinnedToCore(
