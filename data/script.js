@@ -5952,6 +5952,12 @@ function refreshPresenceStatus() {
 
     if (rssiTxt) {
       let extra = [];
+      if (st.enabled === false) {
+        extra.push('⏸️ النظام موقوف حالياً');
+      }
+      if (st.inQuietHours === true) {
+        extra.push('🌙 ساعات الهدوء نشطة (الصوت مكتوم الآن)');
+      }
       if (Array.isArray(st.devices) && st.devices.length > 0) {
         extra.push(`الأجهزة المسجلة: ${st.devices.length}`);
         const activeCount = st.devices.filter(d => d.state === 'present').length;

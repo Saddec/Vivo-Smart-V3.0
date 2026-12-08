@@ -80,8 +80,15 @@ static void wifiConnectTask(void *pvParameters) {
     wifiConnectPending = false;
     vTaskDelete(NULL);
 }
-static String sessionToken = "";
-static unsigned long lastSessionActivity = 0;
+#define MAX_ACTIVE_SESSIONS 6
+struct ActiveSessionSlot {
+    char token[32];
+    unsigned long lastActivity;
+    bool inUse;
+};
+static ActiveSessionSlot activeSessions[MAX_ACTIVE_SESSIONS];
+static int cachedSessionTimeoutMins = 10;
+
 static String generateSessionToken() {
     uint32_t r1 = esp_random();
     uint32_t r2 = esp_random();
@@ -90,21 +97,112 @@ static String generateSessionToken() {
     snprintf(buf, sizeof(buf), "%08x%08x%08x", r1, r2, r3);
     return String(buf);
 }
-static int cachedSessionTimeoutMins = 10;
 
-static bool sessionValid() {
-    if (sessionMutex && xSemaphoreTake(sessionMutex, pdMS_TO_TICKS(50)) != pdTRUE) return false;
-    if (sessionToken.length() == 0) {
-        if (sessionMutex) xSemaphoreGive(sessionMutex);
-        return false;
+static void saveSessionsToNVSUnlocked() {
+    String csv;
+    for (int i = 0; i < MAX_ACTIVE_SESSIONS; i++) {
+        if (activeSessions[i].inUse && activeSessions[i].token[0] != '\0') {
+            if (csv.length() > 0) csv += ",";
+            csv += activeSessions[i].token;
+        }
     }
-    if (millis() - lastSessionActivity > (unsigned long)cachedSessionTimeoutMins * 60000UL) {
-        sessionToken = ""; // Expire session
-        if (sessionMutex) xSemaphoreGive(sessionMutex);
-        return false;
+    Preferences prefs;
+    prefs.begin("session", false);
+    prefs.putString("tokens", csv);
+    prefs.end();
+}
+
+static void loadSessionsFromNVSUnlocked() {
+    memset(activeSessions, 0, sizeof(activeSessions));
+    Preferences prefs;
+    prefs.begin("session", true);
+    cachedSessionTimeoutMins = prefs.getInt("timeout", 10);
+    String csv = prefs.getString("tokens", "");
+    prefs.end();
+
+    unsigned long now = millis();
+    int idx = 0;
+    int start = 0;
+    while (start < (int)csv.length() && idx < MAX_ACTIVE_SESSIONS) {
+        int comma = csv.indexOf(',', start);
+        String tok = (comma < 0) ? csv.substring(start) : csv.substring(start, comma);
+        tok.trim();
+        if (tok.length() >= 16 && tok.length() < (int)sizeof(activeSessions[idx].token)) {
+            strlcpy(activeSessions[idx].token, tok.c_str(), sizeof(activeSessions[idx].token));
+            activeSessions[idx].lastActivity = now;
+            activeSessions[idx].inUse = true;
+            idx++;
+        }
+        if (comma < 0) break;
+        start = comma + 1;
+    }
+}
+
+static bool validateSessionToken(const String& token, bool refreshActivity) {
+    if (token.length() == 0) return false;
+    if (sessionMutex && xSemaphoreTake(sessionMutex, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+
+    unsigned long now = millis();
+    unsigned long timeoutMs = (cachedSessionTimeoutMins > 0)
+        ? ((unsigned long)cachedSessionTimeoutMins * 60000UL)
+        : 0UL;
+    bool matched = false;
+    bool expiredAny = false;
+
+    for (int i = 0; i < MAX_ACTIVE_SESSIONS; i++) {
+        if (!activeSessions[i].inUse) continue;
+        if (timeoutMs > 0 && (now - activeSessions[i].lastActivity > timeoutMs)) {
+            activeSessions[i].inUse = false;
+            activeSessions[i].token[0] = '\0';
+            expiredAny = true;
+            continue;
+        }
+        if (strcmp(activeSessions[i].token, token.c_str()) == 0) {
+            if (refreshActivity) {
+                activeSessions[i].lastActivity = now;
+            }
+            matched = true;
+        }
+    }
+    if (expiredAny) {
+        saveSessionsToNVSUnlocked();
     }
     if (sessionMutex) xSemaphoreGive(sessionMutex);
-    return true;
+    return matched;
+}
+
+static String createNewSessionToken() {
+    String newTok = generateSessionToken();
+    if (sessionMutex && xSemaphoreTake(sessionMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        int targetIdx = -1;
+        unsigned long oldestTime = 0xFFFFFFFFUL;
+        int oldestIdx = 0;
+        for (int i = 0; i < MAX_ACTIVE_SESSIONS; i++) {
+            if (!activeSessions[i].inUse) {
+                targetIdx = i;
+                break;
+            }
+            if (activeSessions[i].lastActivity < oldestTime) {
+                oldestTime = activeSessions[i].lastActivity;
+                oldestIdx = i;
+            }
+        }
+        if (targetIdx < 0) targetIdx = oldestIdx;
+        strlcpy(activeSessions[targetIdx].token, newTok.c_str(), sizeof(activeSessions[targetIdx].token));
+        activeSessions[targetIdx].lastActivity = millis();
+        activeSessions[targetIdx].inUse = true;
+        saveSessionsToNVSUnlocked();
+        xSemaphoreGive(sessionMutex);
+    }
+    return newTok;
+}
+
+static void clearAllSessions() {
+    if (sessionMutex && xSemaphoreTake(sessionMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        memset(activeSessions, 0, sizeof(activeSessions));
+        saveSessionsToNVSUnlocked();
+        xSemaphoreGive(sessionMutex);
+    }
 }
 struct CalendarDownloadJob {
     volatile bool busy = false;
@@ -131,10 +229,7 @@ static void initWebServerLocks() {
     if (uploadMutex == NULL) uploadMutex = xSemaphoreCreateMutex();
     if (calendarJobMutex == NULL) calendarJobMutex = xSemaphoreCreateMutex();
     if (sessionMutex == NULL) sessionMutex = xSemaphoreCreateMutex();
-    Preferences prefs;
-    prefs.begin("session", true);
-    cachedSessionTimeoutMins = prefs.getInt("timeout", 10);
-    prefs.end();
+    loadSessionsFromNVSUnlocked();
 }
 
 static bool lockUpload(uint32_t timeoutMs = 200) {
@@ -156,16 +251,8 @@ static bool requireSession(AsyncWebServerRequest *request) {
     if (token.length() == 0 && request->hasHeader("X-Session-Token")) {
         token = request->getHeader("X-Session-Token")->value();
     }
-    if (sessionValid()) {
-        bool match = false;
-        if (sessionMutex && xSemaphoreTake(sessionMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-            if (token.length() > 0 && token == sessionToken) {
-                lastSessionActivity = millis(); // Refresh activity timer
-                match = true;
-            }
-            xSemaphoreGive(sessionMutex);
-        }
-        if (match) return true;
+    if (validateSessionToken(token, true)) {
+        return true;
     }
     request->send(401, "application/json", "{\"ok\":false,\"error\":\"unauthorized\"}");
     return false;
@@ -963,11 +1050,7 @@ static void handleOtaUpload(AsyncWebServerRequest *request, String filename, siz
     if (token.length() == 0 && request->hasHeader("X-Session-Token")) {
         token = request->getHeader("X-Session-Token")->value();
     }
-    bool validOtaSession = false;
-    if (sessionValid() && sessionMutex && xSemaphoreTake(sessionMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        validOtaSession = (token.length() > 0 && token == sessionToken);
-        xSemaphoreGive(sessionMutex);
-    }
+    bool validOtaSession = validateSessionToken(token, true);
     if (!validOtaSession) return;
     if (!lockUpload()) return;
     if (!index) {
@@ -1057,19 +1140,8 @@ void startWebServer() {
         if (token.length() == 0 && request->hasHeader("X-Session-Token")) {
             token = request->getHeader("X-Session-Token")->value();
         }
-        bool authenticated = false;
-        if (sessionValid()) {
-            if (sessionMutex && xSemaphoreTake(sessionMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-                if (token.length() > 0 && token == sessionToken) {
-                    authenticated = true;
-                    String activeVal = postValue(request, "active", "");
-                    if (activeVal == "1") {
-                        lastSessionActivity = millis(); // Refresh activity timer on client interaction
-                    }
-                }
-                xSemaphoreGive(sessionMutex);
-            }
-        }
+        String activeVal = postValue(request, "active", "");
+        bool authenticated = validateSessionToken(token, activeVal == "1");
 
         DynamicJsonDocument doc(1024);
         doc["authenticated"] = authenticated;
@@ -2025,29 +2097,31 @@ void startWebServer() {
         request->send(200, "application/json", getPresenceConfigJson());
     });
     server.on("/api/presence/config", HTTP_POST, [](AsyncWebServerRequest *request) {
-        PresenceConfig cfg = getPresenceConfig();
-        if (request->hasParam("enabled", true) || request->hasParam("enabled")) 
-            cfg.enabled = postBool(request, "enabled");
-        if (request->hasParam("mode", true) || request->hasParam("mode")) 
-            cfg.mode = postValue(request, "mode").toInt();
-        if (request->hasParam("rssiThresh", true) || request->hasParam("rssiThresh")) 
-            cfg.rssiThreshold = postValue(request, "rssiThresh").toInt();
-        if (request->hasParam("volume", true) || request->hasParam("volume")) 
-            cfg.volume = postValue(request, "volume").toInt();
-        if (request->hasParam("cooldownMinutes", true) || request->hasParam("cooldownMinutes")) 
-            cfg.cooldownMinutes = postValue(request, "cooldownMinutes").toInt();
-        if (request->hasParam("vacateMinutes", true) || request->hasParam("vacateMinutes")) 
-            cfg.vacateMinutes = postValue(request, "vacateMinutes").toInt();
-        if (request->hasParam("quietEn", true) || request->hasParam("quietEn")) 
-            cfg.quietHoursEnabled = postBool(request, "quietEn");
-        if (request->hasParam("qStartH", true) || request->hasParam("qStartH")) 
-            cfg.quietStartHour = postValue(request, "qStartH").toInt();
-        if (request->hasParam("qStartM", true) || request->hasParam("qStartM")) 
-            cfg.quietStartMin = postValue(request, "qStartM").toInt();
-        if (request->hasParam("qEndH", true) || request->hasParam("qEndH")) 
-            cfg.quietEndHour = postValue(request, "qEndH").toInt();
-        if (request->hasParam("qEndM", true) || request->hasParam("qEndM")) 
-            cfg.quietEndMin = postValue(request, "qEndM").toInt();
+        bool hasEnabled = request->hasParam("enabled", true) || request->hasParam("enabled");
+        bool hasMode = request->hasParam("mode", true) || request->hasParam("mode");
+        bool hasRssi = request->hasParam("rssiThresh", true) || request->hasParam("rssiThresh");
+        bool hasVol = request->hasParam("volume", true) || request->hasParam("volume");
+        bool hasCooldown = request->hasParam("cooldownMinutes", true) || request->hasParam("cooldownMinutes");
+        bool hasVacate = request->hasParam("vacateMinutes", true) || request->hasParam("vacateMinutes");
+        bool hasQuietEn = request->hasParam("quietEn", true) || request->hasParam("quietEn");
+        bool hasQStartH = request->hasParam("qStartH", true) || request->hasParam("qStartH");
+        bool hasQStartM = request->hasParam("qStartM", true) || request->hasParam("qStartM");
+        bool hasQEndH = request->hasParam("qEndH", true) || request->hasParam("qEndH");
+        bool hasQEndM = request->hasParam("qEndM", true) || request->hasParam("qEndM");
+
+        updatePresenceGeneralSettings(
+            hasEnabled, hasEnabled ? postBool(request, "enabled") : false,
+            hasMode, hasMode ? (uint8_t)postValue(request, "mode").toInt() : 0,
+            hasRssi, hasRssi ? (int8_t)postValue(request, "rssiThresh").toInt() : -70,
+            hasVol, hasVol ? (uint8_t)postValue(request, "volume").toInt() : 20,
+            hasCooldown, hasCooldown ? (uint32_t)postValue(request, "cooldownMinutes").toInt() : 30,
+            hasVacate, hasVacate ? (uint32_t)postValue(request, "vacateMinutes").toInt() : 10,
+            hasQuietEn, hasQuietEn ? postBool(request, "quietEn") : false,
+            hasQStartH, hasQStartH ? (uint8_t)postValue(request, "qStartH").toInt() : 23,
+            hasQStartM, hasQStartM ? (uint8_t)postValue(request, "qStartM").toInt() : 0,
+            hasQEndH, hasQEndH ? (uint8_t)postValue(request, "qEndH").toInt() : 7,
+            hasQEndM, hasQEndM ? (uint8_t)postValue(request, "qEndM").toInt() : 0
+        );
 
         // Support updating single device from legacy parameters if present
         if (request->hasParam("targetMac", true) || request->hasParam("targetMac")) {
@@ -2059,7 +2133,6 @@ void startWebServer() {
             }
         }
 
-        setPresenceConfig(cfg);
         sendOk(request);
     });
     server.on("/api/presence/device/save", HTTP_POST, [](AsyncWebServerRequest *request) {
@@ -2120,8 +2193,7 @@ void startWebServer() {
         uint8_t testVol = postValue(request, "volume", "0").toInt();
         if (testFile.length() > 0) {
             if (testVol == 0) {
-                PresenceConfig cfg = getPresenceConfig();
-                testVol = cfg.volume > 0 ? cfg.volume : 20;
+                testVol = getPresenceVolume();
             }
             if (!testFile.startsWith("http://") && !testFile.startsWith("https://") && !testFile.startsWith("/")) {
                 testFile = "/" + testFile;
@@ -2549,12 +2621,7 @@ void startWebServer() {
         prefs.end();
         bool ok = postValue(request, "password", "") == saved;
         if (ok) {
-            String newTok = generateSessionToken();
-            if (sessionMutex && xSemaphoreTake(sessionMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-                sessionToken = newTok;
-                lastSessionActivity = millis();
-                xSemaphoreGive(sessionMutex);
-            }
+            String newTok = createNewSessionToken();
             DynamicJsonDocument doc(128);
             doc["ok"] = true;
             doc["token"] = newTok;
@@ -2575,24 +2642,18 @@ void startWebServer() {
             return;
         }
         String token = postValue(request, "token", "");
-        bool tokMatch = false;
-        if (sessionMutex && xSemaphoreTake(sessionMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-            tokMatch = (token.length() > 0 && token == sessionToken);
-            xSemaphoreGive(sessionMutex);
+        if (token.length() == 0 && request->hasHeader("X-Session-Token")) {
+            token = request->getHeader("X-Session-Token")->value();
         }
-        if (!tokMatch) {
+        if (!validateSessionToken(token, true)) {
             request->send(200, "application/json", "{\"ok\":false,\"error\":\"session expired\"}");
             return;
         }
         prefs.begin("auth", false);
         prefs.putString("password", postValue(request, "password", "admin"));
         prefs.end();
-        String newTok = generateSessionToken();
-        if (sessionMutex && xSemaphoreTake(sessionMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-            sessionToken = newTok;
-            lastSessionActivity = millis();
-            xSemaphoreGive(sessionMutex);
-        }
+        clearAllSessions();
+        String newTok = createNewSessionToken();
         DynamicJsonDocument doc(128);
         doc["ok"] = true;
         doc["token"] = newTok;
@@ -2675,10 +2736,7 @@ void startWebServer() {
             prefs.begin("auth", false);
             prefs.putString("password", newPass);
             prefs.end();
-            if (sessionMutex && xSemaphoreTake(sessionMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-                sessionToken = "";
-                xSemaphoreGive(sessionMutex);
-            }
+            clearAllSessions();
             request->send(200, "application/json", "{\"ok\":true}");
         } else {
             request->send(200, "application/json", "{\"ok\":false}");

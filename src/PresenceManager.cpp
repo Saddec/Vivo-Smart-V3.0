@@ -11,6 +11,8 @@
 #include <BLEDevice.h>
 #include <BLEScan.h>
 #include <BLEAdvertisedDevice.h>
+#include <esp_bt.h>
+#include <esp_heap_caps.h>
 #include <esp_wifi.h>
 #include <lwip/etharp.h>
 #include <lwip/ip4_addr.h>
@@ -90,7 +92,10 @@ static PresenceConfig currentConfig;
 static unsigned long lastScanTime = 0;
 static unsigned long lastSubnetSweepTime = 0;
 static bool bleInitialized = false;
+static bool btClassicMemReleased = false;
+static bool bleLowRamLogged = false;
 static SemaphoreHandle_t presenceMutex = NULL;
+static SemaphoreHandle_t bleHardwareMutex = NULL;
 
 static void lockPresence() {
     if (presenceMutex == NULL) presenceMutex = xSemaphoreCreateRecursiveMutex();
@@ -269,10 +274,47 @@ static void loadPresenceConfig() {
 void initPresenceManager() {
     if (presenceMutex == NULL) presenceMutex = xSemaphoreCreateRecursiveMutex();
     if (bleScanMutex == NULL) bleScanMutex = xSemaphoreCreateMutex();
+    if (bleHardwareMutex == NULL) bleHardwareMutex = xSemaphoreCreateMutex();
     lockPresence();
     loadPresenceConfig();
     lastScanTime = 0;
     lastSubnetSweepTime = 0;
+    unlockPresence();
+}
+
+uint8_t getPresenceVolume() {
+    lockPresence();
+    uint8_t vol = currentConfig.volume > 0 ? currentConfig.volume : 20;
+    unlockPresence();
+    return vol;
+}
+
+void updatePresenceGeneralSettings(
+    bool hasEnabled, bool enabled,
+    bool hasMode, uint8_t mode,
+    bool hasRssi, int8_t rssiThreshold,
+    bool hasVolume, uint8_t volume,
+    bool hasCooldown, uint32_t cooldownMinutes,
+    bool hasVacate, uint32_t vacateMinutes,
+    bool hasQuietEn, bool quietHoursEnabled,
+    bool hasQStartH, uint8_t quietStartHour,
+    bool hasQStartM, uint8_t quietStartMin,
+    bool hasQEndH, uint8_t quietEndHour,
+    bool hasQEndM, uint8_t quietEndMin
+) {
+    lockPresence();
+    if (hasEnabled) currentConfig.enabled = enabled;
+    if (hasMode) currentConfig.mode = mode;
+    if (hasRssi) currentConfig.rssiThreshold = rssiThreshold;
+    if (hasVolume) currentConfig.volume = volume;
+    if (hasCooldown) currentConfig.cooldownMinutes = cooldownMinutes;
+    if (hasVacate) currentConfig.vacateMinutes = vacateMinutes;
+    if (hasQuietEn) currentConfig.quietHoursEnabled = quietHoursEnabled;
+    if (hasQStartH) currentConfig.quietStartHour = quietStartHour;
+    if (hasQStartM) currentConfig.quietStartMin = quietStartMin;
+    if (hasQEndH) currentConfig.quietEndHour = quietEndHour;
+    if (hasQEndM) currentConfig.quietEndMin = quietEndMin;
+    savePresenceConfigInternal();
     unlockPresence();
 }
 
@@ -452,6 +494,8 @@ bool savePresenceConfigFromJson(const String& json) {
     return true;
 }
 
+static bool isCurrentTimeInQuietHours(const PresenceConfig& cfg);
+
 String getPresenceStatusJson() {
     lockPresence();
     DynamicJsonDocument doc(4096);
@@ -465,6 +509,10 @@ String getPresenceStatusJson() {
         }
     }
     doc["state"] = anyPresent ? "present" : "away";
+    doc["enabled"] = currentConfig.enabled;
+    doc["mode"] = currentConfig.mode;
+    doc["inQuietHours"] = isCurrentTimeInQuietHours(currentConfig);
+    doc["bleReady"] = bleInitialized;
 
     JsonArray devs = doc.createNestedArray("devices");
     for (uint8_t i = 0; i < currentConfig.deviceCount; i++) {
@@ -715,6 +763,20 @@ String scanNetworkDevicesJson() {
         }
     }
 
+    // Update lastIp on any tracked PresenceDevice whose MAC was just discovered on the LAN
+    lockPresence();
+    for (uint8_t d = 0; d < currentConfig.deviceCount; d++) {
+        if (!currentConfig.devices[d].enabled || strlen(currentConfig.devices[d].mac) == 0) continue;
+        for (const auto& dev : list) {
+            if (dev.ip.length() > 0 && dev.mac.equalsIgnoreCase(currentConfig.devices[d].mac)) {
+                strncpy(currentConfig.devices[d].lastIp, dev.ip.c_str(), sizeof(currentConfig.devices[d].lastIp) - 1);
+                currentConfig.devices[d].lastIp[sizeof(currentConfig.devices[d].lastIp) - 1] = '\0';
+                break;
+            }
+        }
+    }
+    unlockPresence();
+
     DynamicJsonDocument doc(4096);
     JsonArray arr = doc.to<JsonArray>();
     for (const auto& dev : list) {
@@ -811,36 +873,75 @@ String getNetworkDevicesJson() {
     return out;
 }
 
-static bool bleScanRunning = false;
-static void onBleScanFinished(BLEScanResults results) {
+static volatile bool bleScanRunning = false;
+
+static bool ensureBleInitializedUnlocked() {
+    if (bleInitialized) return true;
+    if (!btClassicMemReleased) {
+        esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
+        btClassicMemReleased = true;
+    }
+    size_t freeInt = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    size_t largestInt = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    if (freeInt < 48000 || largestInt < 24000) {
+        if (!bleLowRamLogged) {
+            bleLowRamLogged = true;
+            Serial.printf("[Presence] Skipping BLE init due to low internal RAM (free=%u, largest=%u)\n",
+                          (unsigned)freeInt, (unsigned)largestInt);
+            LOG_SYS("PRESENCE", "BLE disabled safely (low internal RAM: %u B); Wi-Fi presence active", (unsigned)freeInt);
+        }
+        return false;
+    }
+    BLEDevice::init("VivoSmart-Presence");
+    bleInitialized = true;
+    bleLowRamLogged = false;
+    LOG_SYS("PRESENCE", "BLE initialized safely (free internal RAM after init: %u B)",
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    return true;
+}
+
+static void bleScanTask(void *pvParam) {
+    int durationSeconds = (int)(intptr_t)pvParam;
+    if (durationSeconds < 1) durationSeconds = 1;
+    if (durationSeconds > 3) durationSeconds = 3;
+
+    if (bleHardwareMutex == NULL) bleHardwareMutex = xSemaphoreCreateMutex();
+    if (xSemaphoreTake(bleHardwareMutex, pdMS_TO_TICKS(3000)) == pdTRUE) {
+        if (ensureBleInitializedUnlocked()) {
+            BLEScan* pBLEScan = BLEDevice::getScan();
+            if (scanCallbacks == nullptr) {
+                scanCallbacks = new PresenceScanCallbacks();
+                pBLEScan->setAdvertisedDeviceCallbacks(scanCallbacks);
+            }
+            pBLEScan->setActiveScan(true);
+            pBLEScan->setInterval(160);
+            pBLEScan->setWindow(80);
+
+            if (bleScanMutex != NULL && xSemaphoreTake(bleScanMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+                bleScanResults.clear();
+                xSemaphoreGive(bleScanMutex);
+            }
+            pBLEScan->start(durationSeconds, false);
+            pBLEScan->clearResults();
+        }
+        xSemaphoreGive(bleHardwareMutex);
+    }
     bleScanRunning = false;
+    vTaskDelete(NULL);
 }
 
 void triggerBleScanAsync(int durationSeconds) {
     if (bleScanRunning) return;
     if (durationSeconds < 1) durationSeconds = 1;
     if (durationSeconds > 3) durationSeconds = 3;
-
-    if (!bleInitialized) {
-        BLEDevice::init("VivoSmart-Scanner");
-        bleInitialized = true;
-    }
-    BLEScan* pBLEScan = BLEDevice::getScan();
-    if (scanCallbacks == nullptr) {
-        scanCallbacks = new PresenceScanCallbacks();
-        pBLEScan->setAdvertisedDeviceCallbacks(scanCallbacks);
-    }
-    pBLEScan->setActiveScan(true);
-    pBLEScan->setInterval(160);
-    pBLEScan->setWindow(80);
-
-    if (bleScanMutex != NULL && xSemaphoreTake(bleScanMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        bleScanResults.clear();
-        xSemaphoreGive(bleScanMutex);
-    }
-
+    if (bleHardwareMutex == NULL) bleHardwareMutex = xSemaphoreCreateMutex();
     bleScanRunning = true;
-    pBLEScan->start(durationSeconds, onBleScanFinished, false);
+    BaseType_t ok = xTaskCreatePinnedToCore(
+        bleScanTask, "BleScan", 6144, (void*)(intptr_t)durationSeconds, 1, NULL, 0
+    );
+    if (ok != pdPASS) {
+        bleScanRunning = false;
+    }
 }
 
 String getDiscoveredBleDevicesJson() {
@@ -1065,14 +1166,14 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
         }
     }
 
-    // 6. Lightweight rate-limited subnet ARP sweep for unmatched NON-gateway LAN devices
-    //    (discovers new DHCP IPs on home routers when lastIp is empty or stale)
+    // 6. Non-blocking rate-limited background subnet ARP sweep for unmatched NON-gateway LAN devices
+    //    Runs in NetScan background task so systemTask (GPIO/PWM/Scheduler) is NEVER blocked!
     bool needSweep = false;
     for (uint8_t d = 0; d < cfg.deviceCount; d++) {
         if (cfg.devices[d].enabled && !matchedFlags[d] && !cfg.devices[d].isGateway) {
             bool noIp = (strlen(resolvedIps[d]) == 0);
             bool isAway = (cfg.devices[d].state == PRESENCE_AWAY);
-            bool missingAWhile = (cfg.devices[d].lastSeenTime > 0 && (now - cfg.devices[d].lastSeenTime >= 60000UL));
+            bool missingAWhile = (cfg.devices[d].lastSeenTime > 0 && (now - cfg.devices[d].lastSeenTime >= 45000UL));
             if (noIp || isAway || missingAWhile) {
                 needSweep = true;
                 break;
@@ -1080,64 +1181,20 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
         }
     }
 
-    // Skip heavy subnet sweep while a user is actively interacting with the web UI / app
+    // Trigger background NetScan only when web UI is quiet and audio is idle
     bool webQuiet = (g_lastWebActivityMs == 0) || (now - g_lastWebActivityMs >= 15000UL);
-    if (needSweep && webQuiet && myIp != IPAddress(0,0,0,0) && (lastSubnetSweepTime == 0 || (now - lastSubnetSweepTime >= 60000UL))) {
+    if (needSweep && webQuiet && audioManager.getState() == AUDIO_IDLE &&
+        myIp != IPAddress(0,0,0,0) && (lastSubnetSweepTime == 0 || (now - lastSubnetSweepTime >= 60000UL))) {
         lastSubnetSweepTime = now;
-        WiFiUDP udp;
-        if (udp.begin(0)) {
-            for (int i = 1; i <= 254; i += 4) {
-                if (audioManager.getState() != AUDIO_IDLE || WiFi.status() != WL_CONNECTED) break;
-                if (g_lastWebActivityMs > 0 && (millis() - g_lastWebActivityMs < 10000UL)) break;
-                int endBatch = (i + 3 <= 254) ? (i + 3) : 254;
-                for (int h = i; h <= endBatch; h++) {
-                    IPAddress pingIp(myIp[0], myIp[1], myIp[2], h);
-                    if (pingIp == myIp) continue;
-                    udp.beginPacket(pingIp, 9);
-                    udp.write(0);
-                    udp.endPacket();
-                }
-                vTaskDelay(pdMS_TO_TICKS(45));
-
-                safeArpSnapshot(arpSnap);
-                for (const auto& entry : arpSnap) {
-                    char mBuf[18];
-                    snprintf(mBuf, sizeof(mBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
-                             entry.mac[0], entry.mac[1], entry.mac[2],
-                             entry.mac[3], entry.mac[4], entry.mac[5]);
-                    for (uint8_t d = 0; d < cfg.deviceCount; d++) {
-                        if (cfg.devices[d].enabled && !matchedFlags[d] && strcasecmp(cfg.devices[d].mac, mBuf) == 0) {
-                            matchedFlags[d] = true;
-                            ip4_addr_t eIp;
-                            eIp.addr = entry.ip;
-                            char ipBuf[16];
-                            snprintf(ipBuf, sizeof(ipBuf), "%d.%d.%d.%d",
-                                     ip4_addr1(&eIp), ip4_addr2(&eIp), ip4_addr3(&eIp), ip4_addr4(&eIp));
-                            strncpy(resolvedIps[d], ipBuf, 15);
-                            resolvedIps[d][15] = '\0';
-                            IPAddress foundIp(ip4_addr1(&eIp), ip4_addr2(&eIp), ip4_addr3(&eIp), ip4_addr4(&eIp));
-                            gatewayHintFlags[d] = (foundIp == gw) ? 1 : 0;
-                        }
-                    }
-                }
-                bool stillMissing = false;
-                for (uint8_t d = 0; d < cfg.deviceCount; d++) {
-                    if (cfg.devices[d].enabled && !matchedFlags[d] && !cfg.devices[d].isGateway) {
-                        stillMissing = true;
-                        break;
-                    }
-                }
-                if (!stillMissing) break;
-            }
-            udp.stop();
-            refreshGatewayArpQuick();
-        }
+        triggerNetworkScanAsync();
     }
 }
 
 void updatePresenceManager() {
+    // Use static working copy (only called from systemTask) to avoid 2.8 KB stack allocation
+    static PresenceConfig cfg;
     lockPresence();
-    PresenceConfig cfg = currentConfig;
+    cfg = currentConfig;
     unlockPresence();
 
     if (!cfg.enabled || cfg.deviceCount == 0) {
@@ -1218,38 +1275,39 @@ void updatePresenceManager() {
     }
 
     bool setupApOffline = (!wifiConnected) && (WiFi.getMode() & WIFI_MODE_AP);
-    if (!setupApOffline && needBle) {
-        if (!bleInitialized) {
-            BLEDevice::init("VivoSmart-Presence");
-            bleInitialized = true;
-        }
-        BLEScan* pScan = BLEDevice::getScan();
-        pScan->setActiveScan(false);
-        pScan->setInterval(200);
-        pScan->setWindow(60);
+    if (!setupApOffline && needBle && !bleScanRunning) {
+        if (bleHardwareMutex != NULL && xSemaphoreTake(bleHardwareMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            if (ensureBleInitializedUnlocked()) {
+                BLEScan* pScan = BLEDevice::getScan();
+                pScan->setActiveScan(false);
+                pScan->setInterval(200);
+                pScan->setWindow(60);
 
-        BLEScanResults results = pScan->start(1, false);
-        int count = results.getCount();
-        for (int i = 0; i < count; i++) {
-            BLEAdvertisedDevice dev = results.getDevice(i);
-            String devMac = String(dev.getAddress().toString().c_str());
-            devMac.toLowerCase();
-            String devName = dev.haveName() ? String(dev.getName().c_str()) : "";
-            int rssi = dev.getRSSI();
+                BLEScanResults results = pScan->start(1, false);
+                int count = results.getCount();
+                for (int i = 0; i < count; i++) {
+                    BLEAdvertisedDevice dev = results.getDevice(i);
+                    String devMac = String(dev.getAddress().toString().c_str());
+                    devMac.toLowerCase();
+                    String devName = dev.haveName() ? String(dev.getName().c_str()) : "";
+                    int rssi = dev.getRSSI();
 
-            for (uint8_t d = 0; d < cfg.deviceCount; d++) {
-                if (!cfg.devices[d].enabled) continue;
-                bool mMatch = (strlen(cfg.devices[d].mac) > 0 && devMac.equalsIgnoreCase(cfg.devices[d].mac));
-                bool nMatch = (strlen(cfg.devices[d].name) > 0 && devName.length() > 0 && devName.indexOf(cfg.devices[d].name) >= 0);
-                if (mMatch || nMatch) {
-                    if (rssi >= cfg.rssiThreshold) {
-                        bleMatched[d] = true;
-                        devRssi[d] = rssi;
+                    for (uint8_t d = 0; d < cfg.deviceCount; d++) {
+                        if (!cfg.devices[d].enabled) continue;
+                        bool mMatch = (strlen(cfg.devices[d].mac) > 0 && devMac.equalsIgnoreCase(cfg.devices[d].mac));
+                        bool nMatch = (strlen(cfg.devices[d].name) > 0 && devName.length() > 0 && devName.indexOf(cfg.devices[d].name) >= 0);
+                        if (mMatch || nMatch) {
+                            if (rssi >= cfg.rssiThreshold) {
+                                bleMatched[d] = true;
+                                devRssi[d] = rssi;
+                            }
+                        }
                     }
                 }
+                pScan->clearResults();
             }
+            xSemaphoreGive(bleHardwareMutex);
         }
-        pScan->clearResults();
     }
 
     // 3. Process each device independently and persist discovered lastIp / isGateway
@@ -1295,15 +1353,21 @@ void updatePresenceManager() {
                 unsigned long cooldownMs = cfg.cooldownMinutes * 60000UL;
                 bool cooldownExpired = (dev.lastTriggerTime == 0) || (postScanNow - dev.lastTriggerTime >= cooldownMs);
                 bool inQuiet = isCurrentTimeInQuietHours(cfg);
-                bool minAwaySatisfied = (dev.awaySinceTime == 0) || (postScanNow - dev.awaySinceTime >= 180000UL); // 3 minutes away
+                // Short 15s anti-bounce only (device already waited full vacateMinutes to enter AWAY)
+                bool minAwaySatisfied = (dev.awaySinceTime == 0) || (postScanNow - dev.awaySinceTime >= 15000UL);
 
                 if (cooldownExpired && !inQuiet && minAwaySatisfied && !welcomeTriggeredThisLoop) {
                     if (strlen(dev.welcomeFile) > 0) {
+                        String playPath = String(dev.welcomeFile);
+                        playPath.trim();
+                        if (!playPath.startsWith("http://") && !playPath.startsWith("https://") && !playPath.startsWith("/")) {
+                            playPath = "/" + playPath;
+                        }
                         Serial.printf("[Presence] Welcome triggered for device [%s] (%s)! (File: %s)\n",
-                                      dev.name, dev.mac, dev.welcomeFile);
-                        LOG_SYS("PRESENCE", "Welcome triggered for %s (%s): %s", dev.name, dev.mac, dev.welcomeFile);
+                                      dev.name, dev.mac, playPath.c_str());
+                        LOG_SYS("PRESENCE", "Welcome triggered for %s (%s): %s", dev.name, dev.mac, playPath.c_str());
                         audioManager.setAudioDescription("ترحيب ذكي: " + String(dev.name));
-                        sendPlayCommand(dev.welcomeFile, 0, 0, cfg.volume);
+                        sendPlayCommand(playPath.c_str(), 0, 0, cfg.volume);
                         dev.lastTriggerTime = postScanNow;
                         dev.state = PRESENCE_PRESENT;
                         welcomeTriggeredThisLoop = true;
@@ -1317,10 +1381,10 @@ void updatePresenceManager() {
             if ((cfg.mode == 2) && !wifiConnected && !dev.isGateway) {
                 continue;
             }
-            // Vacate logic
+            // Vacate logic: respect user's configured vacateMinutes (minimum 1 minute)
             uint32_t effVacateMins = cfg.vacateMinutes;
-            if ((cfg.mode == 0 || cfg.mode == 2) && effVacateMins < 5) {
-                effVacateMins = 5;
+            if (effVacateMins < 1) {
+                effVacateMins = 1;
             }
             unsigned long vacateMs = effVacateMins * 60000UL;
             if (dev.lastSeenTime > 0 && (postScanNow - dev.lastSeenTime >= vacateMs)) {

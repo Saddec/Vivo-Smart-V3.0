@@ -46,6 +46,20 @@ void initPresenceManager();
 void updatePresenceManager();
 PresenceConfig getPresenceConfig();
 void setPresenceConfig(const PresenceConfig& cfg);
+uint8_t getPresenceVolume();
+void updatePresenceGeneralSettings(
+    bool hasEnabled, bool enabled,
+    bool hasMode, uint8_t mode,
+    bool hasRssi, int8_t rssiThreshold,
+    bool hasVolume, uint8_t volume,
+    bool hasCooldown, uint32_t cooldownMinutes,
+    bool hasVacate, uint32_t vacateMinutes,
+    bool hasQuietEn, bool quietHoursEnabled,
+    bool hasQStartH, uint8_t quietStartHour,
+    bool hasQStartM, uint8_t quietStartMin,
+    bool hasQEndH, uint8_t quietEndHour,
+    bool hasQEndM, uint8_t quietEndMin
+);
 String getPresenceConfigJson();
 bool savePresenceConfigFromJson(const String& json);
 String getPresenceStatusJson();
