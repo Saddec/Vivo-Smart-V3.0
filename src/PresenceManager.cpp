@@ -763,7 +763,8 @@ String scanNetworkDevicesJson() {
         }
     }
 
-    // Update lastIp on any tracked PresenceDevice whose MAC was just discovered on the LAN
+    // Update lastIp & lastSeenTime on any tracked PresenceDevice whose MAC was just discovered on the LAN
+    unsigned long scanNow = millis();
     lockPresence();
     for (uint8_t d = 0; d < currentConfig.deviceCount; d++) {
         if (!currentConfig.devices[d].enabled || strlen(currentConfig.devices[d].mac) == 0) continue;
@@ -771,6 +772,7 @@ String scanNetworkDevicesJson() {
             if (dev.ip.length() > 0 && dev.mac.equalsIgnoreCase(currentConfig.devices[d].mac)) {
                 strncpy(currentConfig.devices[d].lastIp, dev.ip.c_str(), sizeof(currentConfig.devices[d].lastIp) - 1);
                 currentConfig.devices[d].lastIp[sizeof(currentConfig.devices[d].lastIp) - 1] = '\0';
+                currentConfig.devices[d].lastSeenTime = scanNow;
                 break;
             }
         }
@@ -883,12 +885,13 @@ static bool ensureBleInitializedUnlocked() {
     }
     size_t freeInt = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     size_t largestInt = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-    if (freeInt < 48000 || largestInt < 24000) {
+    // Bluedroid (ESP32 BLE Arduino) requires ~115-130 KB of internal DRAM; never init below 130 KB or it panics (OOM)
+    if (freeInt < 130000 || largestInt < 48000) {
         if (!bleLowRamLogged) {
             bleLowRamLogged = true;
-            Serial.printf("[Presence] Skipping BLE init due to low internal RAM (free=%u, largest=%u)\n",
+            Serial.printf("[Presence] Skipping BLE init to prevent OOM panic (free=%u, largest=%u, need>=130000)\n",
                           (unsigned)freeInt, (unsigned)largestInt);
-            LOG_SYS("PRESENCE", "BLE disabled safely (low internal RAM: %u B); Wi-Fi presence active", (unsigned)freeInt);
+            LOG_SYS("PRESENCE", "BLE skipped safely to prevent reboot (RAM=%u B < 130 KB); Wi-Fi presence active", (unsigned)freeInt);
         }
         return false;
     }
@@ -1113,31 +1116,36 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
         }
     }
 
-    // 5. Thread-safe UDP ARP probe for unmatched devices that have a known lastIp (with reply wait)
+    // 5. Thread-safe UDP ARP probe for unmatched devices that have a known lastIp
+    //    Send 2 probes across ~500ms DTIM window so sleeping Android/iOS phones wake and answer ARP reliably
     bool anyProbed = false;
     {
-        WiFiUDP udp;
-        bool udpOpened = false;
-        for (uint8_t d = 0; d < cfg.deviceCount; d++) {
-            if (cfg.devices[d].enabled && !matchedFlags[d] && strlen(resolvedIps[d]) > 0) {
-                IPAddress tip;
-                if (tip.fromString(resolvedIps[d]) && tip != IPAddress(0,0,0,0) && tip != myIp) {
-                    if (!udpOpened) udpOpened = udp.begin(0);
-                    if (udpOpened) {
-                        udp.beginPacket(tip, 9);
-                        udp.write(0);
-                        udp.endPacket();
-                        anyProbed = true;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            WiFiUDP udp;
+            bool udpOpened = false;
+            bool sentThisAttempt = false;
+            for (uint8_t d = 0; d < cfg.deviceCount; d++) {
+                if (cfg.devices[d].enabled && !matchedFlags[d] && strlen(resolvedIps[d]) > 0) {
+                    IPAddress tip;
+                    if (tip.fromString(resolvedIps[d]) && tip != IPAddress(0,0,0,0) && tip != myIp) {
+                        if (!udpOpened) udpOpened = udp.begin(0);
+                        if (udpOpened) {
+                            udp.beginPacket(tip, attempt == 0 ? 9 : 5353);
+                            udp.write(0);
+                            udp.endPacket();
+                            anyProbed = true;
+                            sentThisAttempt = true;
+                        }
                     }
                 }
             }
-        }
-        if (udpOpened) udp.stop();
+            if (udpOpened) udp.stop();
+            if (!sentThisAttempt) break;
 
-        if (anyProbed) {
-            for (int w = 0; w < 4; w++) {
+            bool allResolved = true;
+            for (int w = 0; w < 5; w++) {
                 vTaskDelay(pdMS_TO_TICKS(50));
-                bool allResolved = true;
+                allResolved = true;
                 for (uint8_t d = 0; d < cfg.deviceCount; d++) {
                     if (cfg.devices[d].enabled && !matchedFlags[d] && strlen(resolvedIps[d]) > 0) {
                         IPAddress tip;
@@ -1163,7 +1171,9 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
                 }
                 if (allResolved) break;
             }
+            if (allResolved) break;
         }
+        (void)anyProbed;
     }
 
     // 6. Non-blocking rate-limited background subnet ARP sweep for unmatched NON-gateway LAN devices
