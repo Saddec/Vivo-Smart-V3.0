@@ -252,51 +252,56 @@ void maintainWiFi() {
         static unsigned long lastGwKeepaliveMs = 0;
         static uint8_t gwFailStreak = 0;
         if (nowMs - wifiConnectedAt >= 30000 && (lastGwKeepaliveMs == 0 || nowMs - lastGwKeepaliveMs >= 60000)) {
-            if (audioManager.getState() == AUDIO_IDLE) {
+            if (audioManager.getState() == AUDIO_IDLE && !setupApActive) {
                 lastGwKeepaliveMs = nowMs;
-                IPAddress gw = WiFi.gatewayIP();
-                if (gw != IPAddress(0,0,0,0)) {
-                    // Send a tiny UDP packet via lwIP socket layer to keep router association & ARP fresh
-                    WiFiUDP kaUdp;
-                    if (kaUdp.begin(0)) {
-                        kaUdp.beginPacket(gw, 9);
-                        kaUdp.write(0);
-                        kaUdp.endPacket();
-                        kaUdp.stop();
-                    }
-                    vTaskDelay(pdMS_TO_TICKS(120));
+                // If any web/app client communicated recently, Wi-Fi is proven alive -> never trigger false disconnect
+                if (g_lastWebActivityMs > 0 && (nowMs - g_lastWebActivityMs) < 60000UL) {
+                    gwFailStreak = 0;
+                } else {
+                    IPAddress gw = WiFi.gatewayIP();
+                    if (gw != IPAddress(0,0,0,0)) {
+                        // Send a tiny UDP packet via lwIP socket layer to keep router association & ARP fresh
+                        WiFiUDP kaUdp;
+                        if (kaUdp.begin(0)) {
+                            kaUdp.beginPacket(gw, 9);
+                            kaUdp.write(0);
+                            kaUdp.endPacket();
+                            kaUdp.stop();
+                        }
+                        vTaskDelay(pdMS_TO_TICKS(200));
 
-                    bool gwReachable = false;
-                    ip4_addr_t gw4;
-                    gw4.addr = (uint32_t)gw;
+                        bool gwReachable = false;
+                        ip4_addr_t gw4;
+                        gw4.addr = (uint32_t)gw;
 #ifdef LOCK_TCPIP_CORE
-                    LOCK_TCPIP_CORE();
+                        LOCK_TCPIP_CORE();
 #endif
-                    if (netif_default != nullptr) {
-                        struct eth_addr *eth_ret = nullptr;
-                        const ip4_addr_t *ip_ret = nullptr;
-                        gwReachable = (etharp_find_addr(netif_default, &gw4, &eth_ret, &ip_ret) >= 0 && eth_ret != nullptr);
-                    }
+                        if (netif_default != nullptr) {
+                            struct eth_addr *eth_ret = nullptr;
+                            const ip4_addr_t *ip_ret = nullptr;
+                            gwReachable = (etharp_find_addr(netif_default, &gw4, &eth_ret, &ip_ret) >= 0 && eth_ret != nullptr);
+                        }
 #ifdef LOCK_TCPIP_CORE
-                    UNLOCK_TCPIP_CORE();
+                        UNLOCK_TCPIP_CORE();
 #endif
-                    if (gwReachable) {
-                        gwFailStreak = 0;
-                    } else {
-                        gwFailStreak++;
-                        LOG_W("WIFI", "Gateway %s unreachable in ARP check (%u/3)", gw.toString().c_str(), gwFailStreak);
-                        if (gwFailStreak >= 3) {
+                        if (gwReachable) {
                             gwFailStreak = 0;
-                            LOG_W("WIFI", "Zombie WiFi detected (gateway unreachable). Forcing clean WiFi reconnect...");
-                            WiFi.disconnect(false);
-                            vTaskDelay(pdMS_TO_TICKS(250));
-                            WiFi.setSleep(false);
-                            esp_wifi_set_ps(WIFI_PS_NONE);
-                            WiFi.reconnect();
-                            lastWifiConnected = false;
-                            wifiDisconnectedAt = millis();
-                            lastReconnectAttempt = millis();
-                            return;
+                        } else {
+                            gwFailStreak++;
+                            LOG_W("WIFI", "Gateway %s unreachable in ARP check (%u/5)", gw.toString().c_str(), gwFailStreak);
+                            if (gwFailStreak >= 5) {
+                                gwFailStreak = 0;
+                                LOG_W("WIFI", "Zombie WiFi detected (gateway unreachable). Forcing clean WiFi reconnect...");
+                                WiFi.disconnect(false);
+                                vTaskDelay(pdMS_TO_TICKS(250));
+                                WiFi.setSleep(false);
+                                esp_wifi_set_ps(WIFI_PS_NONE);
+                                WiFi.reconnect();
+                                lastWifiConnected = false;
+                                wifiDisconnectedAt = millis();
+                                lastReconnectAttempt = millis();
+                                return;
+                            }
                         }
                     }
                 }

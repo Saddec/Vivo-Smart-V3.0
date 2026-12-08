@@ -22,6 +22,7 @@
 #include <freertos/semphr.h>
 
 AsyncWebServer server(80);
+volatile unsigned long g_lastWebActivityMs = 0;
 extern QueueHandle_t audioQueue;
 extern AudioManager audioManager;
 extern SemaphoreHandle_t fileBufferMutex;
@@ -232,12 +233,14 @@ static String cleanPath(const String &name) {
 }
 
 static void sendJson(AsyncWebServerRequest *request, JsonDocument &doc) {
+    g_lastWebActivityMs = millis();
     String json;
     serializeJson(doc, json);
     request->send(200, "application/json", json);
 }
 
 static void sendOk(AsyncWebServerRequest *request) {
+    g_lastWebActivityMs = millis();
     request->send(200, "application/json", "{\"ok\":true}");
 }
 
@@ -701,9 +704,13 @@ void handleFileList(AsyncWebServerRequest *request) {
     doc["i2s"]["ready"] = audioManager.isI2SReady();
 
     if (mounted) {
-        lockSD();
-        listFilesRecursively("/", arr, 0);
-        unlockSD();
+        if (tryLockSD(250)) {
+            listFilesRecursively("/", arr, 0);
+            unlockSD();
+        } else if (cachedFileListJson.length() > 0) {
+            request->send(200, "application/json", cachedFileListJson);
+            return;
+        }
     }
 
     String json;
@@ -1008,7 +1015,6 @@ void startWebServer() {
     DefaultHeaders::Instance().addHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, DELETE");
     DefaultHeaders::Instance().addHeader("Access-Control-Allow-Headers", "*");
     DefaultHeaders::Instance().addHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-    DefaultHeaders::Instance().addHeader("Connection", "close");
 
     server.serveStatic("/", LittleFS, "/").setDefaultFile("index.html");
 
@@ -2063,10 +2069,13 @@ void startWebServer() {
         }
     });
     server.on("/api/presence/status", HTTP_GET, [](AsyncWebServerRequest *request) {
+        g_lastWebActivityMs = millis();
         request->send(200, "application/json", getPresenceStatusJson());
     });
     server.on("/api/presence/scan-wifi", HTTP_GET, [](AsyncWebServerRequest *request) {
-        request->send(200, "application/json", scanNetworkDevicesJson());
+        g_lastWebActivityMs = millis();
+        triggerNetworkScanAsync();
+        request->send(200, "application/json", getNetworkDevicesJson());
     });
     server.on("/api/presence/scan-ble", HTTP_GET, [](AsyncWebServerRequest *request) {
         if (request->hasParam("start")) {

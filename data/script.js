@@ -51,61 +51,95 @@ function safeAttr(value) {
   return safeText(value).replace(/`/g, '&#96;');
 }
 
-function apiGet(url, fallback = {}, retries = 2, timeoutMs = 6000) {
-  const headers = {};
-  if (appState.sessionToken) {
-    headers['X-Session-Token'] = appState.sessionToken;
-  }
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
-  return fetch(url, { headers, signal: controller ? controller.signal : undefined })
-    .then((response) => {
-      if (timer) clearTimeout(timer);
-      if (!response.ok) throw new Error(`${response.status} ${url}`);
-      return response.json();
-    })
-    .catch((err) => {
-      if (timer) clearTimeout(timer);
-      console.warn('GET failed:', url, err);
-      if (retries > 0) {
-        return new Promise((r) => setTimeout(r, 1500)).then(() => apiGet(url, fallback, retries - 1, timeoutMs));
-      }
-      return fallback;
-    });
+// Concurrency-limited fetch queue (max 2 simultaneous requests so ESP32 lwIP PCBs never saturate)
+const _espFetchQueue = [];
+let _espFetchActive = 0;
+const _ESP_MAX_CONCURRENT = 2;
+
+function _espQueuedFetch(fn) {
+  return new Promise((resolve, reject) => {
+    const run = () => {
+      _espFetchActive++;
+      Promise.resolve()
+        .then(fn)
+        .then(resolve, reject)
+        .finally(() => {
+          _espFetchActive--;
+          if (_espFetchQueue.length > 0) {
+            const next = _espFetchQueue.shift();
+            next();
+          }
+        });
+    };
+    if (_espFetchActive < _ESP_MAX_CONCURRENT) {
+      run();
+    } else {
+      _espFetchQueue.push(run);
+    }
+  });
+}
+
+function apiGet(url, fallback = {}, retries = 1, timeoutMs = 6000) {
+  return _espQueuedFetch(() => {
+    const headers = {};
+    if (appState.sessionToken) {
+      headers['X-Session-Token'] = appState.sessionToken;
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    return fetch(url, { headers, signal: controller ? controller.signal : undefined })
+      .then((response) => {
+        if (timer) clearTimeout(timer);
+        if (!response.ok) throw new Error(`${response.status} ${url}`);
+        return response.json();
+      })
+      .catch((err) => {
+        if (timer) clearTimeout(timer);
+        console.warn('GET failed:', url, err);
+        throw err;
+      });
+  }).catch(() => {
+    if (retries > 0) {
+      return new Promise((r) => setTimeout(r, 1500)).then(() => apiGet(url, fallback, retries - 1, timeoutMs));
+    }
+    return fallback;
+  });
 }
 
 function apiPost(url, data = {}, timeoutMs = 8000) {
-  let body;
-  if (data instanceof URLSearchParams) {
-    body = new URLSearchParams(data);
-    if (appState.sessionToken && !body.has('token')) body.append('token', appState.sessionToken);
-  } else {
-    const payload = { ...data };
-    if (appState.sessionToken && !payload.token) payload.token = appState.sessionToken;
-    body = formBody(payload);
-  }
-  const headers = { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' };
-  if (appState.sessionToken) {
-    headers['X-Session-Token'] = appState.sessionToken;
-  }
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
-  return fetch(url, {
-    method: 'POST',
-    headers: headers,
-    body: body,
-    signal: controller ? controller.signal : undefined
-  }).then((response) => {
-    if (timer) clearTimeout(timer);
-    if (response.status === 401) {
-      doLogout();
-      throw new Error(`unauthorized ${url}`);
+  return _espQueuedFetch(() => {
+    let body;
+    if (data instanceof URLSearchParams) {
+      body = new URLSearchParams(data);
+      if (appState.sessionToken && !body.has('token')) body.append('token', appState.sessionToken);
+    } else {
+      const payload = { ...data };
+      if (appState.sessionToken && !payload.token) payload.token = appState.sessionToken;
+      body = formBody(payload);
     }
-    if (!response.ok) throw new Error(`${response.status} ${url}`);
-    return response.json().catch(() => ({}));
-  }).catch((err) => {
-    if (timer) clearTimeout(timer);
-    throw err;
+    const headers = { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' };
+    if (appState.sessionToken) {
+      headers['X-Session-Token'] = appState.sessionToken;
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    return fetch(url, {
+      method: 'POST',
+      headers: headers,
+      body: body,
+      signal: controller ? controller.signal : undefined
+    }).then((response) => {
+      if (timer) clearTimeout(timer);
+      if (response.status === 401) {
+        doLogout();
+        throw new Error(`unauthorized ${url}`);
+      }
+      if (!response.ok) throw new Error(`${response.status} ${url}`);
+      return response.json().catch(() => ({}));
+    }).catch((err) => {
+      if (timer) clearTimeout(timer);
+      throw err;
+    });
   });
 }
 
@@ -3850,9 +3884,9 @@ function fetchLogs() {
     tbody.innerHTML = '<tr><td colspan="6" style="text-align: center; padding: 20px; font-weight: bold; color: var(--primary-blue);">جاري تحميل سجل الأحداث...</td></tr>';
   }
   
-  fetch('/api/logs?limit=200')
-    .then(res => res.json())
+  apiGet('/api/logs?limit=200', null, 0, 8000)
     .then(data => {
+      if (data === null) throw new Error('timeout');
       allLogs = Array.isArray(data) ? data : [];
       filterLogs();
     })
@@ -5868,18 +5902,21 @@ function closeWifiScanModal() {
   if (modal) modal.style.display = 'none';
 }
 
-function startWifiScan() {
+function startWifiScan(isRetry = false) {
   const loading = $('wifiScanLoading');
   const list = $('wifiScanResultsList');
-  if (loading) loading.style.display = 'block';
-  if (list) list.innerHTML = '';
+  if (!isRetry) {
+    if (loading) loading.style.display = 'block';
+    if (list) list.innerHTML = '';
+  }
 
-  apiGet('/api/presence/scan-wifi').then((devices) => {
+  apiGet('/api/presence/scan-wifi', [], 0, 8000).then((devices) => {
     if (loading) loading.style.display = 'none';
     if (!list) return;
 
     if (!Array.isArray(devices) || devices.length === 0) {
       list.innerHTML = '<div style="text-align:center; padding:15px; color:rgba(255,255,255,0.5);">لم يتم العثور على أجهزة على الشبكة المحلية حالياً.</div>';
+      if (!isRetry) setTimeout(() => startWifiScan(true), 3000);
       return;
     }
 
@@ -5911,6 +5948,12 @@ function startWifiScan() {
     });
     html += '</div>';
     list.innerHTML = html;
+    if (!isRetry) {
+      setTimeout(() => {
+        const modal = $('wifiScanModal');
+        if (modal && modal.style.display !== 'none') startWifiScan(true);
+      }, 3500);
+    }
   }).catch((err) => {
     if (loading) loading.style.display = 'none';
     if (list) list.innerHTML = `<div style="color:#e74c3c; text-align:center; padding:10px;">فشل فحص الشبكة: ${err.message}</div>`;

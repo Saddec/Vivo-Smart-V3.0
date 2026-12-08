@@ -179,10 +179,11 @@ uint32_t getSDUsedMB() {
     if (!sdInitialized) return 0;
     unsigned long now = millis();
     if (lastSpaceCalcMs == 0 || (now - lastSpaceCalcMs >= 60000)) {
-        lockSD();
-        cachedUsedMB = (uint32_t)(SD.usedBytes() / (1024ULL * 1024ULL));
-        unlockSD();
-        lastSpaceCalcMs = now;
+        if (tryLockSD(150)) {
+            cachedUsedMB = (uint32_t)(SD.usedBytes() / (1024ULL * 1024ULL));
+            unlockSD();
+            lastSpaceCalcMs = now;
+        }
     }
     return cachedUsedMB;
 }
@@ -203,6 +204,13 @@ void lockSD() {
         sdMutex = xSemaphoreCreateRecursiveMutex();
     }
     xSemaphoreTakeRecursive(sdMutex, portMAX_DELAY);
+}
+
+bool tryLockSD(uint32_t timeoutMs) {
+    if (sdMutex == NULL) {
+        sdMutex = xSemaphoreCreateRecursiveMutex();
+    }
+    return xSemaphoreTakeRecursive(sdMutex, pdMS_TO_TICKS(timeoutMs)) == pdTRUE;
 }
 
 void unlockSD() {

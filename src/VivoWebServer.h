@@ -11,5 +11,6 @@ void handleFileUpload(AsyncWebServerRequest *request, String filename, size_t in
 extern AsyncWebServer server;
 extern Preferences prefs;
 extern QueueHandle_t audioQueue;
+extern volatile unsigned long g_lastWebActivityMs;
 
 #endif

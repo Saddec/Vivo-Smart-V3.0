@@ -2,6 +2,7 @@
 #include "SystemTask.h"
 #include "AudioTask.h"
 #include "EventLogger.h"
+#include "VivoWebServer.h"
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <Preferences.h>
@@ -48,23 +49,41 @@ static bool safeArpFindMac(IPAddress targetIp, uint8_t outMac[6]) {
 
 static void safeArpSnapshot(std::vector<SafeArpEntry>& outEntries) {
     outEntries.clear();
+    SafeArpEntry tmp[ARP_TABLE_SIZE];
+    size_t count = 0;
 #ifdef LOCK_TCPIP_CORE
     LOCK_TCPIP_CORE();
 #endif
-    for (size_t slot = 0; slot < ARP_TABLE_SIZE; slot++) {
+    for (size_t slot = 0; slot < ARP_TABLE_SIZE && count < ARP_TABLE_SIZE; slot++) {
         ip4_addr_t *entryIp = nullptr;
         struct netif *entryNif = nullptr;
         struct eth_addr *entryEth = nullptr;
         if (etharp_get_entry(slot, &entryIp, &entryNif, &entryEth) == 1 && entryIp && entryEth) {
-            SafeArpEntry e;
-            e.ip = entryIp->addr;
-            memcpy(e.mac, entryEth->addr, 6);
-            outEntries.push_back(e);
+            tmp[count].ip = entryIp->addr;
+            memcpy(tmp[count].mac, entryEth->addr, 6);
+            count++;
         }
     }
 #ifdef LOCK_TCPIP_CORE
     UNLOCK_TCPIP_CORE();
 #endif
+    outEntries.reserve(count);
+    for (size_t i = 0; i < count; i++) {
+        outEntries.push_back(tmp[i]);
+    }
+}
+
+static void refreshGatewayArpQuick() {
+    if (WiFi.status() != WL_CONNECTED) return;
+    IPAddress gw = WiFi.gatewayIP();
+    if (gw == IPAddress(0,0,0,0)) return;
+    WiFiUDP udp;
+    if (udp.begin(0)) {
+        udp.beginPacket(gw, 9);
+        udp.write(0);
+        udp.endPacket();
+        udp.stop();
+    }
 }
 
 static PresenceConfig currentConfig;
@@ -612,13 +631,14 @@ String scanNetworkDevicesJson() {
         list.push_back(gwDev);
     }
 
-    // 3. Subnet scan
+    // 3. Subnet scan (gentle batches of 4 to avoid evicting gateway/clients from 10-slot lwIP ARP table)
     if (myIp != IPAddress(0,0,0,0)) {
         WiFiUDP udp;
         if (udp.begin(0)) {
             std::vector<SafeArpEntry> arpSnap;
-            for (int i = 1; i <= 254; i += 16) {
-                int endBatch = (i + 15 <= 254) ? (i + 15) : 254;
+            for (int i = 1; i <= 254; i += 4) {
+                if (WiFi.status() != WL_CONNECTED) break;
+                int endBatch = (i + 3 <= 254) ? (i + 3) : 254;
                 for (int h = i; h <= endBatch; h++) {
                     IPAddress pingIp(myIp[0], myIp[1], myIp[2], h);
                     if (pingIp == myIp) continue;
@@ -626,7 +646,7 @@ String scanNetworkDevicesJson() {
                     udp.write(0);
                     udp.endPacket();
                 }
-                vTaskDelay(pdMS_TO_TICKS(30));
+                vTaskDelay(pdMS_TO_TICKS(45));
 
                 safeArpSnapshot(arpSnap);
                 for (const auto& entry : arpSnap) {
@@ -662,6 +682,7 @@ String scanNetworkDevicesJson() {
                 }
             }
             udp.stop();
+            refreshGatewayArpQuick();
         }
     }
 
@@ -703,6 +724,88 @@ String scanNetworkDevicesJson() {
         obj["name"] = dev.name;
         obj["type"] = dev.type;
     }
+    String out;
+    serializeJson(doc, out);
+    return out;
+}
+
+static SemaphoreHandle_t netScanMutex = NULL;
+static String cachedNetScanJson = "[]";
+static volatile bool netScanRunning = false;
+
+static void networkScanTask(void *pvParam) {
+    String result = scanNetworkDevicesJson();
+    if (netScanMutex == NULL) netScanMutex = xSemaphoreCreateMutex();
+    if (xSemaphoreTake(netScanMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+        cachedNetScanJson = result;
+        xSemaphoreGive(netScanMutex);
+    }
+    netScanRunning = false;
+    vTaskDelete(NULL);
+}
+
+void triggerNetworkScanAsync() {
+    if (netScanRunning) return;
+    if (netScanMutex == NULL) netScanMutex = xSemaphoreCreateMutex();
+    netScanRunning = true;
+    BaseType_t ok = xTaskCreatePinnedToCore(networkScanTask, "NetScan", 6144, NULL, 1, NULL, 0);
+    if (ok != pdPASS) {
+        netScanRunning = false;
+    }
+}
+
+String getNetworkDevicesJson() {
+    if (netScanMutex != NULL && xSemaphoreTake(netScanMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        String snap = cachedNetScanJson;
+        xSemaphoreGive(netScanMutex);
+        if (snap.length() > 2) return snap;
+    }
+
+    // Fast non-blocking fallback snapshot (self + gateway + SoftAP clients, zero vTaskDelay/LOCK_TCPIP_CORE)
+    DynamicJsonDocument doc(2048);
+    JsonArray arr = doc.to<JsonArray>();
+    IPAddress myIp = WiFi.localIP();
+    IPAddress gwIp = WiFi.gatewayIP();
+    String myMac = WiFi.macAddress();
+    myMac.toLowerCase();
+
+    JsonObject selfObj = arr.createNestedObject();
+    selfObj["ip"] = myIp.toString();
+    selfObj["mac"] = myMac;
+    selfObj["name"] = "جهاز Vivo Smart (الحالي)";
+    selfObj["type"] = "self";
+
+    if (gwIp != IPAddress(0,0,0,0) && gwIp != myIp) {
+        const uint8_t* bssid = WiFi.BSSID();
+        char gwMacStr[18] = "";
+        if (bssid != nullptr) {
+            snprintf(gwMacStr, sizeof(gwMacStr), "%02x:%02x:%02x:%02x:%02x:%02x",
+                     bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
+        }
+        JsonObject gwObj = arr.createNestedObject();
+        gwObj["ip"] = gwIp.toString();
+        gwObj["mac"] = String(gwMacStr);
+        gwObj["name"] = "الراوتر / نقطة الاتصال (Gateway / Hotspot)";
+        gwObj["type"] = "gateway";
+    }
+
+    if (WiFi.getMode() & WIFI_MODE_AP) {
+        wifi_sta_list_t staList;
+        if (esp_wifi_ap_get_sta_list(&staList) == ESP_OK) {
+            for (int i = 0; i < staList.num; i++) {
+                char macBuf[18];
+                snprintf(macBuf, sizeof(macBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                         staList.sta[i].mac[0], staList.sta[i].mac[1], staList.sta[i].mac[2],
+                         staList.sta[i].mac[3], staList.sta[i].mac[4], staList.sta[i].mac[5]);
+                JsonObject obj = arr.createNestedObject();
+                obj["ip"] = "";
+                obj["mac"] = String(macBuf);
+                obj["name"] = getDeviceVendorName(staList.sta[i].mac);
+                obj["type"] = "ap_client";
+            }
+        }
+    }
+
     String out;
     serializeJson(doc, out);
     return out;
@@ -977,13 +1080,16 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
         }
     }
 
-    if (needSweep && myIp != IPAddress(0,0,0,0) && (lastSubnetSweepTime == 0 || (now - lastSubnetSweepTime >= 60000UL))) {
+    // Skip heavy subnet sweep while a user is actively interacting with the web UI / app
+    bool webQuiet = (g_lastWebActivityMs == 0) || (now - g_lastWebActivityMs >= 15000UL);
+    if (needSweep && webQuiet && myIp != IPAddress(0,0,0,0) && (lastSubnetSweepTime == 0 || (now - lastSubnetSweepTime >= 60000UL))) {
         lastSubnetSweepTime = now;
         WiFiUDP udp;
         if (udp.begin(0)) {
-            for (int i = 1; i <= 254; i += 16) {
+            for (int i = 1; i <= 254; i += 4) {
                 if (audioManager.getState() != AUDIO_IDLE || WiFi.status() != WL_CONNECTED) break;
-                int endBatch = (i + 15 <= 254) ? (i + 15) : 254;
+                if (g_lastWebActivityMs > 0 && (millis() - g_lastWebActivityMs < 10000UL)) break;
+                int endBatch = (i + 3 <= 254) ? (i + 3) : 254;
                 for (int h = i; h <= endBatch; h++) {
                     IPAddress pingIp(myIp[0], myIp[1], myIp[2], h);
                     if (pingIp == myIp) continue;
@@ -991,7 +1097,7 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
                     udp.write(0);
                     udp.endPacket();
                 }
-                vTaskDelay(pdMS_TO_TICKS(25));
+                vTaskDelay(pdMS_TO_TICKS(45));
 
                 safeArpSnapshot(arpSnap);
                 for (const auto& entry : arpSnap) {
@@ -1024,6 +1130,7 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
                 if (!stillMissing) break;
             }
             udp.stop();
+            refreshGatewayArpQuick();
         }
     }
 }

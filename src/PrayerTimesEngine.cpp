@@ -16,7 +16,9 @@
 // but we keep julianDate for gregorianToHijri.
 
 static double julianDate(time_t t) {
-    struct tm *utc = gmtime(&t);
+    struct tm utcBuf;
+    struct tm *utc = gmtime_r(&t, &utcBuf);
+    if (!utc) return 2451545.0;
     int Y = utc->tm_year + 1900;
     int M = utc->tm_mon + 1;
     int D = utc->tm_mday;

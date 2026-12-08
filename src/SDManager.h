@@ -21,6 +21,7 @@ uint8_t getActiveSDMisoPin();
 uint8_t getActiveSDMosiPin();
 
 void lockSD();
+bool tryLockSD(uint32_t timeoutMs = 200);
 void unlockSD();
 void initSDMutex();
 

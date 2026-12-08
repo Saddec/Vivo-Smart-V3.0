@@ -50,6 +50,8 @@ String getPresenceConfigJson();
 bool savePresenceConfigFromJson(const String& json);
 String getPresenceStatusJson();
 String scanNetworkDevicesJson();
+void triggerNetworkScanAsync();
+String getNetworkDevicesJson();
 void triggerBleScanAsync(int durationSeconds = 2);
 String getDiscoveredBleDevicesJson();
 String scanNearbyBleDevicesJson(int durationSeconds = 2);
