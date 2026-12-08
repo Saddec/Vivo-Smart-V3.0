@@ -87,6 +87,7 @@ static void refreshGatewayArpQuick() {
 static PresenceConfig currentConfig;
 static unsigned long lastScanTime = 0;
 static unsigned long lastSubnetSweepTime = 0;
+static unsigned long netScanMatchedAt[MAX_PRESENCE_DEVICES] = {0};
 static SemaphoreHandle_t presenceMutex = NULL;
 
 static void lockPresence() {
@@ -352,9 +353,11 @@ bool deletePresenceDevice(int id) {
 
     for (int i = id; i < currentConfig.deviceCount - 1; i++) {
         currentConfig.devices[i] = currentConfig.devices[i + 1];
+        netScanMatchedAt[i] = netScanMatchedAt[i + 1];
     }
     currentConfig.deviceCount--;
     memset(&currentConfig.devices[currentConfig.deviceCount], 0, sizeof(PresenceDevice));
+    netScanMatchedAt[currentConfig.deviceCount] = 0;
 
     savePresenceConfigInternal();
     unlockPresence();
@@ -713,16 +716,20 @@ String scanNetworkDevicesJson() {
         }
     }
 
-    // Update lastIp & lastSeenTime on any tracked PresenceDevice whose MAC was just discovered on the LAN
+    // Update lastIp, lastSeenTime & netScanMatchedAt on any tracked PresenceDevice discovered on the LAN
+    // so updatePresenceManager() immediately treats it as PRESENT even if the phone enters Wi-Fi sleep right after
     unsigned long scanNow = millis();
     lockPresence();
     for (uint8_t d = 0; d < currentConfig.deviceCount; d++) {
         if (!currentConfig.devices[d].enabled || strlen(currentConfig.devices[d].mac) == 0) continue;
         for (const auto& dev : list) {
-            if (dev.ip.length() > 0 && dev.mac.equalsIgnoreCase(currentConfig.devices[d].mac)) {
-                strncpy(currentConfig.devices[d].lastIp, dev.ip.c_str(), sizeof(currentConfig.devices[d].lastIp) - 1);
-                currentConfig.devices[d].lastIp[sizeof(currentConfig.devices[d].lastIp) - 1] = '\0';
+            if (dev.mac.equalsIgnoreCase(currentConfig.devices[d].mac)) {
+                if (dev.ip.length() > 0) {
+                    strncpy(currentConfig.devices[d].lastIp, dev.ip.c_str(), sizeof(currentConfig.devices[d].lastIp) - 1);
+                    currentConfig.devices[d].lastIp[sizeof(currentConfig.devices[d].lastIp) - 1] = '\0';
+                }
                 currentConfig.devices[d].lastSeenTime = scanNow;
+                netScanMatchedAt[d] = scanNow;
                 break;
             }
         }
@@ -1056,9 +1063,8 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
         }
     }
 
-    // Trigger background NetScan only when web UI is quiet and audio is idle
-    bool webQuiet = (g_lastWebActivityMs == 0) || (now - g_lastWebActivityMs >= 15000UL);
-    if (needSweep && webQuiet && audioManager.getState() == AUDIO_IDLE &&
+    // Trigger background NetScan whenever audio is idle (runs gently in Core-0 background task so Web UI stays responsive)
+    if (needSweep && audioManager.getState() == AUDIO_IDLE &&
         myIp != IPAddress(0,0,0,0) && (lastSubnetSweepTime == 0 || (now - lastSubnetSweepTime >= 60000UL))) {
         lastSubnetSweepTime = now;
         triggerNetworkScanAsync();
@@ -1140,9 +1146,19 @@ void updatePresenceManager() {
         if (!dev.enabled) continue;
         if (i >= cfg.deviceCount || strcasecmp(dev.mac, cfg.devices[i].mac) != 0) continue;
 
-        if (wifiConnected && strncmp(dev.lastIp, resolvedIps[i], sizeof(dev.lastIp)) != 0) {
-            strncpy(dev.lastIp, resolvedIps[i], sizeof(dev.lastIp) - 1);
-            dev.lastIp[sizeof(dev.lastIp) - 1] = '\0';
+        bool discoveredByNetScan = (netScanMatchedAt[i] > 0 && (postScanNow - netScanMatchedAt[i] <= 30000UL));
+        if (discoveredByNetScan) {
+            netScanMatchedAt[i] = 0;
+        }
+
+        if (wifiConnected) {
+            if (strlen(resolvedIps[i]) > 0 && strncmp(dev.lastIp, resolvedIps[i], sizeof(dev.lastIp)) != 0) {
+                strncpy(dev.lastIp, resolvedIps[i], sizeof(dev.lastIp) - 1);
+                dev.lastIp[sizeof(dev.lastIp) - 1] = '\0';
+            } else if (!discoveredByNetScan && strlen(cfg.devices[i].lastIp) > 0 && strlen(resolvedIps[i]) == 0) {
+                // Step 5 explicitly cleared stale DHCP IP after detecting a different MAC
+                dev.lastIp[0] = '\0';
+            }
         }
         if (gatewayHint[i] >= 0) {
             bool newGw = (gatewayHint[i] == 1);
@@ -1152,7 +1168,7 @@ void updatePresenceManager() {
             }
         }
 
-        bool isPresentNow = wifiMatched[i];
+        bool isPresentNow = wifiMatched[i] || discoveredByNetScan;
 
         if (isPresentNow) {
             dev.lastSeenTime = postScanNow;
