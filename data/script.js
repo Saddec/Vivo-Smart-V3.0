@@ -5907,7 +5907,7 @@ function savePresenceConfig() {
 
   const payload = {
     enabled: $('presenceEnabled')?.checked ? '1' : '0',
-    mode: $('presenceMode')?.value || '0',
+    mode: '2',
     rssiThresh: $('presenceRssi')?.value || '-65',
     volume: $('presenceVolume')?.value || '20',
     cooldownMinutes: $('presenceCooldown')?.value || '30',

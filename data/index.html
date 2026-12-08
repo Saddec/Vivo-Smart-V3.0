@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="/all.min.css">   <!-- نسخة محلية كاحتياطي -->
-  <link rel="stylesheet" href="/style.css?v=3.25">
+  <link rel="stylesheet" href="/style.css?v=3.26">
   <link href="https://fonts.googleapis.com/css2?family=Amiri:ital,wght@0,400;0,700;1,400;1,700&family=Cairo:wght@300;400;500;600;700;800;900&family=Tajawal:wght@400;500;700;800;900&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" media="print" onload="this.media='all'">
 </head>
@@ -856,25 +856,10 @@
         </div>
 
         <div id="presenceFieldsContainer">
-          <div class="row">
-            <div class="col">
-              <label><i class="fas fa-broadcast-tower"></i> طريقة رصد التواجد</label>
-              <select id="presenceMode" onchange="onPresenceModeChange()">
-                <option value="0">الهجين الذكي (BLE + Wi-Fi) [موصى به]</option>
-                <option value="1">بلوتوث فقط (BLE RSSI Proximity)</option>
-                <option value="2">واي فاي فقط (Wi-Fi Presence)</option>
-              </select>
-            </div>
-            <div class="col" id="presenceRssiCol">
-              <label><i class="fas fa-signal"></i> حساسية مسافة الاقتراب (BLE RSSI)</label>
-              <select id="presenceRssi">
-                <option value="-55">قريب جداً (~1 متر - إشارة قوية جداً)</option>
-                <option value="-65" selected>مسافة قريبة (~1.5 إلى 2 متر)</option>
-                <option value="-75">مسافة متوسطة (~3 إلى 4 أمتار - نفس الغرفة)</option>
-                <option value="-85">مسافة عامة (~5 أمتار وأكثر)</option>
-              </select>
-            </div>
+          <div style="background:rgba(46,204,113,0.12); border:1px solid rgba(46,204,113,0.35); color:#2ecc71; padding:10px 14px; border-radius:10px; margin-bottom:14px; font-size:13px;">
+            <i class="fas fa-wifi"></i> <strong>وضع الرصد: واي فاي فقط (Wi-Fi Presence)</strong> — تم إلغاء البلوتوث لتخفيف الحمل على المعالج وتوفير ذاكرة الـ RAM بأعلى استقرار.
           </div>
+          <input type="hidden" id="presenceMode" value="2">
 
           <!-- Multi-Device Presence Config -->
           <div style="background:rgba(255,255,255,0.05); padding:16px; border-radius:12px; margin:15px 0;">
@@ -891,9 +876,6 @@
                 </button>
                 <button type="button" onclick="openWifiScanModal()" style="background:linear-gradient(135deg, #2ecc71, #27ae60); color:#fff; font-weight:bold; padding:8px 16px; font-size:13px; border:none; border-radius:8px; cursor:pointer; display:inline-flex; align-items:center; gap:6px;">
                   <i class="fas fa-network-wired"></i> فحص أجهزة الواي فاي
-                </button>
-                <button type="button" onclick="openBleScanModal()" style="background:linear-gradient(135deg, #9b59b6, #8e44ad); color:#fff; font-weight:bold; padding:8px 16px; font-size:13px; border:none; border-radius:8px; cursor:pointer; display:inline-flex; align-items:center; gap:6px;">
-                  <i class="fab fa-bluetooth-b"></i> فحص البلوتوث
                 </button>
               </div>
             </div>
@@ -935,7 +917,7 @@
               <div class="col">
                 <label><i class="fas fa-walking"></i> تأكيد مغادرة المكان (Vacate Timeout)</label>
                 <select id="presenceVacate">
-                  <option value="3">3 دقائق (سريع - للبلوتوث)</option>
+                  <option value="3">3 دقائق (سريع)</option>
                   <option value="5">5 دقائق</option>
                   <option value="10" selected>10 دقائق (موصى به للهواتف والواي فاي)</option>
                   <option value="15">15 دقيقة</option>
@@ -1589,6 +1571,6 @@
     </div>
   </main>
 
-  <script src="/script.js?v=3.25"></script>
+  <script src="/script.js?v=3.26"></script>
 </body>
 </html>

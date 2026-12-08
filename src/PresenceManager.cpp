@@ -8,11 +8,7 @@
 #include <Preferences.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
-#include <BLEDevice.h>
-#include <BLEScan.h>
-#include <BLEAdvertisedDevice.h>
 #include <esp_bt.h>
-#include <esp_heap_caps.h>
 #include <esp_wifi.h>
 #include <lwip/etharp.h>
 #include <lwip/ip4_addr.h>
@@ -91,11 +87,7 @@ static void refreshGatewayArpQuick() {
 static PresenceConfig currentConfig;
 static unsigned long lastScanTime = 0;
 static unsigned long lastSubnetSweepTime = 0;
-static bool bleInitialized = false;
-static bool btClassicMemReleased = false;
-static bool bleLowRamLogged = false;
 static SemaphoreHandle_t presenceMutex = NULL;
-static SemaphoreHandle_t bleHardwareMutex = NULL;
 
 static void lockPresence() {
     if (presenceMutex == NULL) presenceMutex = xSemaphoreCreateRecursiveMutex();
@@ -105,49 +97,6 @@ static void lockPresence() {
 static void unlockPresence() {
     if (presenceMutex != NULL) xSemaphoreGiveRecursive(presenceMutex);
 }
-
-struct DiscoveredBleDevice {
-    String name;
-    String mac;
-    int rssi;
-};
-
-static std::vector<DiscoveredBleDevice> bleScanResults;
-static SemaphoreHandle_t bleScanMutex = NULL;
-
-class PresenceScanCallbacks : public BLEAdvertisedDeviceCallbacks {
-    void onResult(BLEAdvertisedDevice advertisedDevice) override {
-        String addr = String(advertisedDevice.getAddress().toString().c_str());
-        addr.toLowerCase();
-        String name = "";
-        if (advertisedDevice.haveName()) {
-            name = String(advertisedDevice.getName().c_str());
-        }
-        int rssi = advertisedDevice.getRSSI();
-
-        if (bleScanMutex != NULL && xSemaphoreTake(bleScanMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-            bool found = false;
-            for (auto& d : bleScanResults) {
-                if (d.mac.equalsIgnoreCase(addr)) {
-                    d.rssi = rssi;
-                    if (name.length() > 0) d.name = name;
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                DiscoveredBleDevice dev;
-                dev.mac = addr;
-                dev.name = name;
-                dev.rssi = rssi;
-                bleScanResults.push_back(dev);
-            }
-            xSemaphoreGive(bleScanMutex);
-        }
-    }
-};
-
-static PresenceScanCallbacks* scanCallbacks = nullptr;
 
 static void savePresenceConfigInternal() {
     Preferences prefs;
@@ -192,7 +141,7 @@ static void loadPresenceConfig() {
     Preferences prefs;
     prefs.begin("presence", true);
     currentConfig.enabled = prefs.getBool("enabled", false);
-    currentConfig.mode = prefs.getUChar("mode", 0); // 0 = Hybrid, 1 = BLE, 2 = WiFi
+    currentConfig.mode = 2; // Wi-Fi Only (BLE removed to maximize free RAM & stability)
     currentConfig.rssiThreshold = (int8_t)prefs.getChar("rssiThresh", -70);
     currentConfig.volume = prefs.getUChar("vol", 20);
     currentConfig.cooldownMinutes = prefs.getUInt("cooldown", 30);
@@ -272,9 +221,9 @@ static void loadPresenceConfig() {
 }
 
 void initPresenceManager() {
+    // Permanently release all Bluetooth controller DRAM back to heap (Wi-Fi Only mode)
+    esp_bt_controller_mem_release(ESP_BT_MODE_BTDM);
     if (presenceMutex == NULL) presenceMutex = xSemaphoreCreateRecursiveMutex();
-    if (bleScanMutex == NULL) bleScanMutex = xSemaphoreCreateMutex();
-    if (bleHardwareMutex == NULL) bleHardwareMutex = xSemaphoreCreateMutex();
     lockPresence();
     loadPresenceConfig();
     lastScanTime = 0;
@@ -304,7 +253,8 @@ void updatePresenceGeneralSettings(
 ) {
     lockPresence();
     if (hasEnabled) currentConfig.enabled = enabled;
-    if (hasMode) currentConfig.mode = mode;
+    (void)hasMode; (void)mode;
+    currentConfig.mode = 2; // Always Wi-Fi Only
     if (hasRssi) currentConfig.rssiThreshold = rssiThreshold;
     if (hasVolume) currentConfig.volume = volume;
     if (hasCooldown) currentConfig.cooldownMinutes = cooldownMinutes;
@@ -510,9 +460,9 @@ String getPresenceStatusJson() {
     }
     doc["state"] = anyPresent ? "present" : "away";
     doc["enabled"] = currentConfig.enabled;
-    doc["mode"] = currentConfig.mode;
+    doc["mode"] = 2;
     doc["inQuietHours"] = isCurrentTimeInQuietHours(currentConfig);
-    doc["bleReady"] = bleInitialized;
+    doc["bleReady"] = false;
 
     JsonArray devs = doc.createNestedArray("devices");
     for (uint8_t i = 0; i < currentConfig.deviceCount; i++) {
@@ -875,103 +825,18 @@ String getNetworkDevicesJson() {
     return out;
 }
 
-static volatile bool bleScanRunning = false;
-
-static bool ensureBleInitializedUnlocked() {
-    if (bleInitialized) return true;
-    if (!btClassicMemReleased) {
-        esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
-        btClassicMemReleased = true;
-    }
-    size_t freeInt = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-    size_t largestInt = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-    // Bluedroid (ESP32 BLE Arduino) requires ~115-130 KB of internal DRAM; never init below 130 KB or it panics (OOM)
-    if (freeInt < 130000 || largestInt < 48000) {
-        if (!bleLowRamLogged) {
-            bleLowRamLogged = true;
-            Serial.printf("[Presence] Skipping BLE init to prevent OOM panic (free=%u, largest=%u, need>=130000)\n",
-                          (unsigned)freeInt, (unsigned)largestInt);
-            LOG_SYS("PRESENCE", "BLE skipped safely to prevent reboot (RAM=%u B < 130 KB); Wi-Fi presence active", (unsigned)freeInt);
-        }
-        return false;
-    }
-    BLEDevice::init("VivoSmart-Presence");
-    bleInitialized = true;
-    bleLowRamLogged = false;
-    LOG_SYS("PRESENCE", "BLE initialized safely (free internal RAM after init: %u B)",
-            (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
-    return true;
-}
-
-static void bleScanTask(void *pvParam) {
-    int durationSeconds = (int)(intptr_t)pvParam;
-    if (durationSeconds < 1) durationSeconds = 1;
-    if (durationSeconds > 3) durationSeconds = 3;
-
-    if (bleHardwareMutex == NULL) bleHardwareMutex = xSemaphoreCreateMutex();
-    if (xSemaphoreTake(bleHardwareMutex, pdMS_TO_TICKS(3000)) == pdTRUE) {
-        if (ensureBleInitializedUnlocked()) {
-            BLEScan* pBLEScan = BLEDevice::getScan();
-            if (scanCallbacks == nullptr) {
-                scanCallbacks = new PresenceScanCallbacks();
-                pBLEScan->setAdvertisedDeviceCallbacks(scanCallbacks);
-            }
-            pBLEScan->setActiveScan(true);
-            pBLEScan->setInterval(160);
-            pBLEScan->setWindow(80);
-
-            if (bleScanMutex != NULL && xSemaphoreTake(bleScanMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                bleScanResults.clear();
-                xSemaphoreGive(bleScanMutex);
-            }
-            pBLEScan->start(durationSeconds, false);
-            pBLEScan->clearResults();
-        }
-        xSemaphoreGive(bleHardwareMutex);
-    }
-    bleScanRunning = false;
-    vTaskDelete(NULL);
-}
-
+// BLE completely removed for Wi-Fi-only low-RAM stability; keep safe no-op API stubs for backward compatibility
 void triggerBleScanAsync(int durationSeconds) {
-    if (bleScanRunning) return;
-    if (durationSeconds < 1) durationSeconds = 1;
-    if (durationSeconds > 3) durationSeconds = 3;
-    if (bleHardwareMutex == NULL) bleHardwareMutex = xSemaphoreCreateMutex();
-    bleScanRunning = true;
-    BaseType_t ok = xTaskCreatePinnedToCore(
-        bleScanTask, "BleScan", 6144, (void*)(intptr_t)durationSeconds, 1, NULL, 0
-    );
-    if (ok != pdPASS) {
-        bleScanRunning = false;
-    }
+    (void)durationSeconds;
 }
 
 String getDiscoveredBleDevicesJson() {
-    DynamicJsonDocument doc(4096);
-    JsonArray arr = doc.to<JsonArray>();
-
-    if (bleScanMutex != NULL && xSemaphoreTake(bleScanMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
-        std::sort(bleScanResults.begin(), bleScanResults.end(), [](const DiscoveredBleDevice& a, const DiscoveredBleDevice& b) {
-            return a.rssi > b.rssi;
-        });
-
-        for (const auto& dev : bleScanResults) {
-            JsonObject obj = arr.createNestedObject();
-            obj["name"] = dev.name.length() > 0 ? dev.name : "بلوتوث (Unknown BLE Device)";
-            obj["mac"] = dev.mac;
-            obj["rssi"] = dev.rssi;
-        }
-        xSemaphoreGive(bleScanMutex);
-    }
-
-    String out;
-    serializeJson(doc, out);
-    return out;
+    return "[]";
 }
 
 String scanNearbyBleDevicesJson(int durationSeconds) {
-    return getDiscoveredBleDevicesJson();
+    (void)durationSeconds;
+    return "[]";
 }
 
 void testPlayWelcome(const char* file, uint8_t volume) {
@@ -1240,7 +1105,7 @@ void updatePresenceManager() {
     // Wi-Fi disconnect protection for non-gateway LAN devices (e.g. home router reboot):
     // Keep non-gateway devices frozen as PRESENT while Wi-Fi is down,
     // while allowing gateway/hotspot devices to age out normally when the hotspot leaves!
-    if ((cfg.mode == 0 || cfg.mode == 2) && !wifiConnected) {
+    if (!wifiConnected) {
         lockPresence();
         for (uint8_t i = 0; i < currentConfig.deviceCount; i++) {
             if (currentConfig.devices[i].enabled &&
@@ -1249,7 +1114,6 @@ void updatePresenceManager() {
                 currentConfig.devices[i].lastSeenTime = now;
             }
         }
-        // Refresh local snapshot after updating non-gateway lastSeenTime
         cfg = currentConfig;
         unlockPresence();
     }
@@ -1257,70 +1121,15 @@ void updatePresenceManager() {
     bool wifiMatched[MAX_PRESENCE_DEVICES] = {false};
     int8_t gatewayHint[MAX_PRESENCE_DEVICES];
     char resolvedIps[MAX_PRESENCE_DEVICES][16];
-    bool bleMatched[MAX_PRESENCE_DEVICES] = {false};
-    int devRssi[MAX_PRESENCE_DEVICES];
     for (uint8_t i = 0; i < MAX_PRESENCE_DEVICES; i++) {
         gatewayHint[i] = -1;
         resolvedIps[i][0] = '\0';
-        devRssi[i] = -100;
     }
 
-    // 1. Wi-Fi check (single pass across all devices)
-    if (cfg.mode == 0 || cfg.mode == 2) {
-        checkWifiPresenceMulti(cfg, wifiMatched, gatewayHint, resolvedIps, now);
-    }
+    // Single-pass Wi-Fi Presence check across all devices (lightweight, zero BLE overhead)
+    checkWifiPresenceMulti(cfg, wifiMatched, gatewayHint, resolvedIps, now);
 
-    // 2. BLE check (single pass across all devices)
-    bool needBle = false;
-    if (cfg.mode == 1) {
-        needBle = true;
-    } else if (cfg.mode == 0) {
-        // Hybrid: only need BLE if at least one device wasn't seen on Wi-Fi
-        for (uint8_t i = 0; i < cfg.deviceCount; i++) {
-            if (cfg.devices[i].enabled && !wifiMatched[i] && strlen(cfg.devices[i].mac) > 0) {
-                needBle = true;
-                break;
-            }
-        }
-    }
-
-    bool setupApOffline = (!wifiConnected) && (WiFi.getMode() & WIFI_MODE_AP);
-    if (!setupApOffline && needBle && !bleScanRunning) {
-        if (bleHardwareMutex != NULL && xSemaphoreTake(bleHardwareMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            if (ensureBleInitializedUnlocked()) {
-                BLEScan* pScan = BLEDevice::getScan();
-                pScan->setActiveScan(false);
-                pScan->setInterval(200);
-                pScan->setWindow(60);
-
-                BLEScanResults results = pScan->start(1, false);
-                int count = results.getCount();
-                for (int i = 0; i < count; i++) {
-                    BLEAdvertisedDevice dev = results.getDevice(i);
-                    String devMac = String(dev.getAddress().toString().c_str());
-                    devMac.toLowerCase();
-                    String devName = dev.haveName() ? String(dev.getName().c_str()) : "";
-                    int rssi = dev.getRSSI();
-
-                    for (uint8_t d = 0; d < cfg.deviceCount; d++) {
-                        if (!cfg.devices[d].enabled) continue;
-                        bool mMatch = (strlen(cfg.devices[d].mac) > 0 && devMac.equalsIgnoreCase(cfg.devices[d].mac));
-                        bool nMatch = (strlen(cfg.devices[d].name) > 0 && devName.length() > 0 && devName.indexOf(cfg.devices[d].name) >= 0);
-                        if (mMatch || nMatch) {
-                            if (rssi >= cfg.rssiThreshold) {
-                                bleMatched[d] = true;
-                                devRssi[d] = rssi;
-                            }
-                        }
-                    }
-                }
-                pScan->clearResults();
-            }
-            xSemaphoreGive(bleHardwareMutex);
-        }
-    }
-
-    // 3. Process each device independently and persist discovered lastIp / isGateway
+    // Process each device independently and persist discovered lastIp / isGateway
     lockPresence();
     bool welcomeTriggeredThisLoop = false;
     bool gatewayFlagChanged = false;
@@ -1331,33 +1140,22 @@ void updatePresenceManager() {
         if (!dev.enabled) continue;
         if (i >= cfg.deviceCount || strcasecmp(dev.mac, cfg.devices[i].mac) != 0) continue;
 
-        // Copy back resolved IP (or cleared stale IP) to currentConfig!
-        if (cfg.mode == 0 || cfg.mode == 2) {
-            if (wifiConnected && strncmp(dev.lastIp, resolvedIps[i], sizeof(dev.lastIp)) != 0) {
-                strncpy(dev.lastIp, resolvedIps[i], sizeof(dev.lastIp) - 1);
-                dev.lastIp[sizeof(dev.lastIp) - 1] = '\0';
-            }
-            if (gatewayHint[i] >= 0) {
-                bool newGw = (gatewayHint[i] == 1);
-                if (dev.isGateway != newGw) {
-                    dev.isGateway = newGw;
-                    gatewayFlagChanged = true;
-                }
+        if (wifiConnected && strncmp(dev.lastIp, resolvedIps[i], sizeof(dev.lastIp)) != 0) {
+            strncpy(dev.lastIp, resolvedIps[i], sizeof(dev.lastIp) - 1);
+            dev.lastIp[sizeof(dev.lastIp) - 1] = '\0';
+        }
+        if (gatewayHint[i] >= 0) {
+            bool newGw = (gatewayHint[i] == 1);
+            if (dev.isGateway != newGw) {
+                dev.isGateway = newGw;
+                gatewayFlagChanged = true;
             }
         }
 
-        bool isPresentNow = false;
-        if (cfg.mode == 0) {
-            isPresentNow = wifiMatched[i] || (bleMatched[i] && devRssi[i] >= cfg.rssiThreshold);
-        } else if (cfg.mode == 1) {
-            isPresentNow = bleMatched[i] && (devRssi[i] >= cfg.rssiThreshold);
-        } else if (cfg.mode == 2) {
-            isPresentNow = wifiMatched[i];
-        }
+        bool isPresentNow = wifiMatched[i];
 
         if (isPresentNow) {
             dev.lastSeenTime = postScanNow;
-            if (devRssi[i] > -100) dev.lastRssi = devRssi[i];
 
             if (dev.state == PRESENCE_AWAY) {
                 unsigned long cooldownMs = cfg.cooldownMinutes * 60000UL;
