@@ -76,6 +76,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     return '💡 مستمر (Continuous)';
   }
 
+  String _formatTime12hAr(int hour24, int minute) {
+    final int h = hour24.clamp(0, 23);
+    final int m = minute.clamp(0, 59);
+    final bool isPm = h >= 12;
+    final int h12 = (h % 12 == 0) ? 12 : (h % 12);
+    return '${h12.toString().padLeft(2, '0')}:${m.toString().padLeft(2, '0')} ${isPm ? 'مساءً' : 'صباحاً'}';
+  }
+
   List<DropdownMenuItem<String>> _buildGpioModeDropdownItems() {
     return _gpioOutputModes
         .map((m) => DropdownMenuItem<String>(
@@ -6117,6 +6125,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                             },
                           ),
                           IconButton(
+                            icon: const Icon(Icons.edit_outlined, color: Color(0xFF00F2FE)),
+                            tooltip: 'تعديل الربط',
+                            onPressed: () => _showAddOutputMappingDialog(context, existing: item),
+                          ),
+                          IconButton(
                             icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
                             tooltip: 'حذف الربط',
                             onPressed: () async {
@@ -6212,20 +6225,42 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                                   ),
                                 ],
                                 const SizedBox(height: 4),
-                                Row(
+                                Wrap(
+                                  spacing: 10,
+                                  runSpacing: 4,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
                                   children: [
-                                    const Icon(Icons.access_time, size: 12, color: Colors.white38),
-                                    const SizedBox(width: 4),
-                                    Text(
-                                      'الوقت: ${startH.toString().padLeft(2, '0')}:${startM.toString().padLeft(2, '0')} إلى ${endH.toString().padLeft(2, '0')}:${endM.toString().padLeft(2, '0')}',
-                                      style: GoogleFonts.orbitron(color: Colors.white54, fontSize: 11),
+                                    Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        const Icon(Icons.access_time, size: 12, color: Color(0xFF00F2FE)),
+                                        const SizedBox(width: 4),
+                                        Text(
+                                          'من ${_formatTime12hAr(startH, startM)} إلى ${_formatTime12hAr(endH, endM)}',
+                                          style: GoogleFonts.cairo(color: Colors.white70, fontSize: 11.5),
+                                        ),
+                                      ],
                                     ),
-                                    const SizedBox(width: 12),
-                                    const Icon(Icons.repeat, size: 12, color: Colors.white38),
-                                    const SizedBox(width: 4),
-                                    Text(
-                                      type == 'daily' ? 'يومي' : type == 'weekly' ? 'أسبوعي' : 'شهري',
-                                      style: GoogleFonts.cairo(color: Colors.white54, fontSize: 11),
+                                    Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        const Icon(Icons.repeat, size: 12, color: Colors.white38),
+                                        const SizedBox(width: 4),
+                                        Text(
+                                          type == 'daily'
+                                              ? 'يومي'
+                                              : type == 'weekly'
+                                                  ? 'أسبوعي'
+                                                  : type == 'monthly'
+                                                      ? 'شهري'
+                                                      : type == 'specific'
+                                                          ? 'تاريخ محدد'
+                                                          : type == 'yearly'
+                                                              ? 'سنوي'
+                                                              : type,
+                                          style: GoogleFonts.cairo(color: Colors.white54, fontSize: 11),
+                                        ),
+                                      ],
                                     ),
                                   ],
                                 ),
@@ -6241,6 +6276,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                             onPressed: () async {
                               await ref.read(gpioProvider.notifier).toggleGpioOutput(pin, mode: mode);
                             },
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.edit_outlined, color: Color(0xFF00F2FE)),
+                            tooltip: 'تعديل الجدول',
+                            onPressed: () => _showAddGpioScheduleDialog(context, s, index),
                           ),
                           IconButton(
                             icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
@@ -6490,13 +6530,17 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     );
   }
 
-  // Add Output Mapping dialog helper (dropdown populated from actual scheduled alerts + system prayers!)
-  void _showAddOutputMappingDialog(BuildContext context) {
-    int selectedPin = 4;
-    String selectedAlertValue = '';
-    String selectedMode = 'continuous';
-    final customAlertController = TextEditingController();
-    final durController = TextEditingController(text: '5');
+  // Add/Edit Output Mapping dialog helper (dropdown populated from actual scheduled alerts + system prayers!)
+  void _showAddOutputMappingDialog(BuildContext context, {Map<String, dynamic>? existing}) {
+    final bool isEdit = existing != null;
+    int selectedPin = int.tryParse(existing?['pin']?.toString() ?? '') ?? 4;
+    if (!const [4, 5, 6, 7, 15].contains(selectedPin)) selectedPin = 4;
+    final String existingAlert = (existing?['alert'] ?? '').toString().trim();
+    String selectedAlertValue = existingAlert;
+    String selectedMode = _sanitizeGpioMode(existing?['mode']);
+    final customAlertController = TextEditingController(text: existingAlert);
+    final durController = TextEditingController(text: (existing?['duration'] ?? 5).toString());
+    bool initializedExisting = false;
 
     // Ensure latest alerts are loaded
     ref.read(alertsProvider.notifier).refresh();
@@ -6531,7 +6575,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                   final pIdx = int.tryParse(raw['prayerIndex']?.toString() ?? '') ?? 0;
                   meta = 'صلاة ${(pIdx >= 0 && pIdx < pNames.length) ? pNames[pIdx] : pIdx}';
                 } else if (raw['hour'] != null && raw['minute'] != null) {
-                  meta = '${raw['hour'].toString().padLeft(2, '0')}:${raw['minute'].toString().padLeft(2, '0')}';
+                  meta = _formatTime12hAr(
+                    int.tryParse(raw['hour'].toString()) ?? 0,
+                    int.tryParse(raw['minute'].toString()) ?? 0,
+                  );
                 }
                 alertChoices.add({
                   'value': val,
@@ -6558,6 +6605,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
               }
             }
 
+            if (!initializedExisting) {
+              initializedExisting = true;
+              if (existingAlert.isNotEmpty && !seen.contains(existingAlert)) {
+                selectedAlertValue = '__custom__';
+              }
+            }
             if (selectedAlertValue.isEmpty || !seen.contains(selectedAlertValue)) {
               selectedAlertValue = alertChoices.isNotEmpty ? alertChoices.first['value']! : '__custom__';
             }
@@ -6567,7 +6620,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                 return AlertDialog(
                   backgroundColor: const Color(0xFF1C132E),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-                  title: Text('ربط مخرج تلقائي مع تنبيه', style: GoogleFonts.cairo(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
+                  title: Text(
+                    isEdit ? 'تعديل ربط المخرج GPIO $selectedPin' : 'ربط مخرج تلقائي مع تنبيه',
+                    style: GoogleFonts.cairo(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
+                  ),
                   content: SingleChildScrollView(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
@@ -6697,17 +6753,62 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     );
   }
 
-  // Add GPIO Schedule dialog helper
+  // Add/Edit GPIO Schedule dialog helper (with 12-hour AM/PM time picker & full schedule types)
   void _showAddGpioScheduleDialog(BuildContext context, Map<String, dynamic>? sched, int index) {
+    final bool isEdit = sched != null && index >= 0;
     final nameController = TextEditingController(text: sched?['name']?.toString() ?? '');
     int selectedPin = int.tryParse(sched?['pin']?.toString() ?? '') ?? 4;
     if (!const [4, 5, 6, 7, 15].contains(selectedPin)) selectedPin = 4;
     int selectedState = (sched?['state'] == false) ? 0 : 1;
     String selectedMode = _sanitizeGpioMode(sched?['mode']);
-    final startHController = TextEditingController(text: (sched?['startHour'] ?? 0).toString());
-    final startMController = TextEditingController(text: (sched?['startMin'] ?? 0).toString());
-    final endHController = TextEditingController(text: (sched?['endHour'] ?? 0).toString());
-    final endMController = TextEditingController(text: (sched?['endMin'] ?? 0).toString());
+
+    String selectedType = (sched?['type'] ?? 'daily').toString();
+    if (!const ['daily', 'weekly', 'monthly', 'specific', 'yearly'].contains(selectedType)) {
+      selectedType = 'daily';
+    }
+
+    // Parse weekly days bitmask
+    final Set<int> selectedWeekDays = {};
+    final int existingDow = int.tryParse(sched?['dayOfWeek']?.toString() ?? '-1') ?? -1;
+    if (selectedType == 'weekly' && existingDow >= 0) {
+      if (existingDow >= 128) {
+        final int mask = existingDow & 0x7F;
+        for (int d = 0; d < 7; d++) {
+          if ((mask & (1 << d)) != 0) selectedWeekDays.add(d);
+        }
+      } else if (existingDow <= 6) {
+        selectedWeekDays.add(existingDow);
+      } else {
+        for (int d = 0; d < 7; d++) {
+          if ((existingDow & (1 << d)) != 0) selectedWeekDays.add(d);
+        }
+      }
+    }
+
+    final dayOfMonthController = TextEditingController(
+      text: ((int.tryParse(sched?['dayOfMonth']?.toString() ?? '1') ?? 1).clamp(1, 31)).toString(),
+    );
+    final specificDateController = TextEditingController(
+      text: (sched?['specificDate']?.toString() ?? '').isNotEmpty
+          ? sched!['specificDate'].toString()
+          : '${DateTime.now().year}-${DateTime.now().month.toString().padLeft(2, '0')}-${DateTime.now().day.toString().padLeft(2, '0')}',
+    );
+
+    TimeOfDay startTime = TimeOfDay(
+      hour: (int.tryParse(sched?['startHour']?.toString() ?? '') ?? TimeOfDay.now().hour).clamp(0, 23),
+      minute: (int.tryParse(sched?['startMin']?.toString() ?? '') ?? TimeOfDay.now().minute).clamp(0, 59),
+    );
+    TimeOfDay endTime = TimeOfDay(
+      hour: (int.tryParse(sched?['endHour']?.toString() ?? '') ?? ((startTime.hour + 1) % 24)).clamp(0, 23),
+      minute: (int.tryParse(sched?['endMin']?.toString() ?? '') ?? startTime.minute).clamp(0, 59),
+    );
+
+    final String existingAlertFile = (sched?['alertFile'] ?? '').toString();
+    final int existingPlayDur = int.tryParse(sched?['playDurationSec']?.toString() ?? '0') ?? 0;
+    final int existingRepeat = int.tryParse(sched?['repeatCount']?.toString() ?? '0') ?? 0;
+    final int existingVolume = int.tryParse(sched?['volume']?.toString() ?? '20') ?? 20;
+
+    const weekDayLabels = ['أحد', 'إثنين', 'ثلاثاء', 'أربعاء', 'خميس', 'جمعة', 'سبت'];
 
     showDialog(
       context: context,
@@ -6715,18 +6816,127 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         textDirection: TextDirection.rtl,
         child: StatefulBuilder(
           builder: (context, setDialogState) {
+            Widget buildTimeTile({
+              required String label,
+              required TimeOfDay time,
+              required ValueChanged<TimeOfDay> onChanged,
+            }) {
+              final bool isPm = time.hour >= 12;
+              return Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                decoration: BoxDecoration(
+                  color: Colors.white.withOpacity(0.04),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: const Color(0xFF00F2FE).withOpacity(0.3)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(label, style: GoogleFonts.cairo(color: Colors.white60, fontSize: 11.5)),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(8),
+                            onTap: () async {
+                              final picked = await showTimePicker(
+                                context: context,
+                                initialTime: time,
+                                builder: (ctx, child) {
+                                  return MediaQuery(
+                                    data: MediaQuery.of(ctx).copyWith(alwaysUse24HourFormat: false),
+                                    child: Theme(
+                                      data: ThemeData.dark().copyWith(
+                                        colorScheme: const ColorScheme.dark(
+                                          primary: Color(0xFF00F2FE),
+                                          onPrimary: Color(0xFF0B1021),
+                                          surface: Color(0xFF1C132E),
+                                          onSurface: Colors.white,
+                                        ),
+                                      ),
+                                      child: child!,
+                                    ),
+                                  );
+                                },
+                              );
+                              if (picked != null) {
+                                setDialogState(() => onChanged(picked));
+                              }
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                              decoration: BoxDecoration(
+                                color: Colors.black.withOpacity(0.35),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  const Icon(Icons.access_time, color: Color(0xFF00F2FE), size: 17),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    _formatTime12hAr(time.hour, time.minute),
+                                    style: GoogleFonts.cairo(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        // Quick AM / PM toggle buttons
+                        ToggleButtons(
+                          isSelected: [!isPm, isPm],
+                          borderRadius: BorderRadius.circular(8),
+                          constraints: const BoxConstraints(minHeight: 36, minWidth: 52),
+                          fillColor: const Color(0xFF00F2FE),
+                          selectedColor: const Color(0xFF0B1021),
+                          color: Colors.white70,
+                          borderColor: Colors.white24,
+                          selectedBorderColor: const Color(0xFF00F2FE),
+                          onPressed: (idx) {
+                            final bool wantPm = idx == 1;
+                            if (wantPm != isPm) {
+                              final int newHour = wantPm ? ((time.hour % 12) + 12) : (time.hour % 12);
+                              setDialogState(() {
+                                onChanged(TimeOfDay(hour: newHour, minute: time.minute));
+                              });
+                            }
+                          },
+                          children: [
+                            Text('صباحاً', style: GoogleFonts.cairo(fontSize: 11.5, fontWeight: FontWeight.bold)),
+                            Text('مساءً', style: GoogleFonts.cairo(fontSize: 11.5, fontWeight: FontWeight.bold)),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              );
+            }
+
             return AlertDialog(
               backgroundColor: const Color(0xFF1C132E),
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-              title: Text('إضافة جدول مخرج مجدول', style: GoogleFonts.cairo(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
+              title: Text(
+                isEdit ? 'تعديل جدول مخرج مجدول' : 'إضافة جدول مخرج مجدول',
+                style: GoogleFonts.cairo(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
+              ),
               content: SingleChildScrollView(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     TextField(
                       controller: nameController,
                       style: const TextStyle(color: Colors.white),
-                      decoration: InputDecoration(hintText: 'اسم الجدول/الوصف', hintStyle: GoogleFonts.cairo(color: Colors.white30)),
+                      decoration: InputDecoration(
+                        labelText: 'اسم الجدول / الوصف',
+                        labelStyle: GoogleFonts.cairo(color: Colors.white60, fontSize: 12),
+                        hintText: 'مثال: إضاءة الحديقة',
+                        hintStyle: GoogleFonts.cairo(color: Colors.white30),
+                      ),
                     ),
                     const SizedBox(height: 10),
                     DropdownButtonFormField<int>(
@@ -6780,48 +6990,92 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                       ),
                     ],
                     const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: startHController,
-                            style: const TextStyle(color: Colors.white),
-                            keyboardType: TextInputType.number,
-                            decoration: InputDecoration(labelText: 'ساعة البدء', labelStyle: GoogleFonts.cairo(color: Colors.white30, fontSize: 12)),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: TextField(
-                            controller: startMController,
-                            style: const TextStyle(color: Colors.white),
-                            keyboardType: TextInputType.number,
-                            decoration: InputDecoration(labelText: 'دقيقة البدء', labelStyle: GoogleFonts.cairo(color: Colors.white30, fontSize: 12)),
-                          ),
-                        ),
+                    DropdownButtonFormField<String>(
+                      dropdownColor: const Color(0xFF1C132E),
+                      isExpanded: true,
+                      value: selectedType,
+                      style: GoogleFonts.cairo(color: Colors.white, fontSize: 13),
+                      decoration: const InputDecoration(labelText: 'نوع التكرار'),
+                      items: const [
+                        DropdownMenuItem<String>(value: 'daily', child: Text('يومي')),
+                        DropdownMenuItem<String>(value: 'weekly', child: Text('أسبوعي (أيام محددة)')),
+                        DropdownMenuItem<String>(value: 'monthly', child: Text('شهري')),
+                        DropdownMenuItem<String>(value: 'specific', child: Text('تاريخ محدد')),
+                        DropdownMenuItem<String>(value: 'yearly', child: Text('سنوي')),
                       ],
+                      onChanged: (val) {
+                        setDialogState(() {
+                          selectedType = val ?? 'daily';
+                        });
+                      },
+                    ),
+                    if (selectedType == 'weekly') ...[
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: List.generate(7, (d) {
+                          final bool picked = selectedWeekDays.contains(d);
+                          return FilterChip(
+                            label: Text(
+                              weekDayLabels[d],
+                              style: GoogleFonts.cairo(
+                                color: picked ? const Color(0xFF0B1021) : Colors.white70,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            selected: picked,
+                            selectedColor: const Color(0xFF00F2FE),
+                            backgroundColor: Colors.white.withOpacity(0.08),
+                            checkmarkColor: const Color(0xFF0B1021),
+                            onSelected: (v) {
+                              setDialogState(() {
+                                if (v) {
+                                  selectedWeekDays.add(d);
+                                } else {
+                                  selectedWeekDays.remove(d);
+                                }
+                              });
+                            },
+                          );
+                        }),
+                      ),
+                    ],
+                    if (selectedType == 'monthly') ...[
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: dayOfMonthController,
+                        style: const TextStyle(color: Colors.white),
+                        keyboardType: TextInputType.number,
+                        decoration: InputDecoration(
+                          labelText: 'رقم اليوم في الشهر (1 - 31)',
+                          labelStyle: GoogleFonts.cairo(color: Colors.white60, fontSize: 12),
+                        ),
+                      ),
+                    ],
+                    if (selectedType == 'specific' || selectedType == 'yearly') ...[
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: specificDateController,
+                        style: const TextStyle(color: Colors.white),
+                        decoration: InputDecoration(
+                          labelText: 'التاريخ (YYYY-MM-DD)',
+                          labelStyle: GoogleFonts.cairo(color: Colors.white60, fontSize: 12),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 12),
+                    buildTimeTile(
+                      label: 'وقت البدء (اضغط لاختيار الساعة أو التبديل بين صباحاً/مساءً)',
+                      time: startTime,
+                      onChanged: (t) => startTime = t,
                     ),
                     const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: endHController,
-                            style: const TextStyle(color: Colors.white),
-                            keyboardType: TextInputType.number,
-                            decoration: InputDecoration(labelText: 'ساعة الانتهاء', labelStyle: GoogleFonts.cairo(color: Colors.white30, fontSize: 12)),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: TextField(
-                            controller: endMController,
-                            style: const TextStyle(color: Colors.white),
-                            keyboardType: TextInputType.number,
-                            decoration: InputDecoration(labelText: 'دقيقة الانتهاء', labelStyle: GoogleFonts.cairo(color: Colors.white30, fontSize: 12)),
-                          ),
-                        ),
-                      ],
+                    buildTimeTile(
+                      label: 'وقت الانتهاء (اضغط لاختيار الساعة أو التبديل بين صباحاً/مساءً)',
+                      time: endTime,
+                      onChanged: (t) => endTime = t,
                     ),
                   ],
                 ),
@@ -6834,37 +7088,69 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                 ElevatedButton(
                   onPressed: () async {
                     final name = nameController.text.trim();
-                    final startH = int.tryParse(startHController.text) ?? 0;
-                    final startM = int.tryParse(startMController.text) ?? 0;
-                    final endH = int.tryParse(endHController.text) ?? 0;
-                    final endM = int.tryParse(endMController.text) ?? 0;
+                    if (name.isEmpty) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('يرجى إدخال اسم الجدول'), backgroundColor: Colors.orange),
+                      );
+                      return;
+                    }
+                    int dayOfWeekVal = -1;
+                    if (selectedType == 'weekly') {
+                      if (selectedWeekDays.isEmpty) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('يرجى اختيار يوم واحد على الأقل'), backgroundColor: Colors.orange),
+                        );
+                        return;
+                      }
+                      int mask = 0;
+                      for (final d in selectedWeekDays) {
+                        mask |= (1 << d);
+                      }
+                      dayOfWeekVal = 128 | mask;
+                    }
+                    final int dayOfMonthVal = selectedType == 'monthly'
+                        ? (int.tryParse(dayOfMonthController.text) ?? 1).clamp(1, 31)
+                        : -1;
 
-                    if (name.isEmpty) return;
                     Navigator.pop(context);
 
                     final success = await ref.read(gpioProvider.notifier).addGpioSchedule({
                       'name': name,
                       'pin': selectedPin,
-                      'state': selectedState == 1,
+                      'state': selectedState == 1 ? 1 : 0,
                       'mode': selectedMode,
-                      'type': 'daily',
-                      'startHour': startH,
-                      'startMin': startM,
-                      'endHour': endH,
-                      'endMin': endM,
+                      'type': selectedType,
+                      'startHour': startTime.hour,
+                      'startMin': startTime.minute,
+                      'endHour': endTime.hour,
+                      'endMin': endTime.minute,
+                      'dayOfWeek': dayOfWeekVal,
+                      'dayOfMonth': dayOfMonthVal,
+                      'specificDate': (selectedType == 'specific' || selectedType == 'yearly')
+                          ? specificDateController.text.trim()
+                          : '',
+                      'alertFile': existingAlertFile,
+                      'playDuration': existingPlayDur,
+                      'repeatCount': existingRepeat,
+                      'volume': existingVolume,
                     }, index);
 
                     if (context.mounted) {
                       ScaffoldMessenger.of(context).showSnackBar(
                         SnackBar(
-                          content: Text(success ? 'تم حفظ الجدول المجدول بنجاح' : 'فشل حفظ الجدول المجدول'),
+                          content: Text(success
+                              ? (isEdit ? 'تم تعديل الجدول بنجاح' : 'تم حفظ الجدول المجدول بنجاح')
+                              : 'فشل حفظ الجدول المجدول'),
                           backgroundColor: success ? Colors.green : Colors.redAccent,
                         ),
                       );
                     }
                   },
                   style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF00F2FE)),
-                  child: Text('حفظ', style: GoogleFonts.cairo(color: const Color(0xFF0B1021), fontWeight: FontWeight.bold)),
+                  child: Text(
+                    isEdit ? 'حفظ التعديل' : 'حفظ',
+                    style: GoogleFonts.cairo(color: const Color(0xFF0B1021), fontWeight: FontWeight.bold),
+                  ),
                 ),
               ],
             );
