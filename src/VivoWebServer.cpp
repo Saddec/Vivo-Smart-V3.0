@@ -1026,7 +1026,7 @@ void startWebServer() {
         sendJson(request, doc);
     });
 
-    server.on("/api/time", HTTP_GET, [](AsyncWebServerRequest *request) {
+    server.on(AsyncURIMatcher::exact("/api/time"), HTTP_GET, [](AsyncWebServerRequest *request) {
         request->send(200, "text/plain", getCurrentTimeStr());
     });
 
@@ -1549,7 +1549,19 @@ void startWebServer() {
         sendJson(request, doc);
     });
 
-    server.on("/api/prayer/daily_offset", HTTP_POST, [](AsyncWebServerRequest *request) {
+    server.on("/api/prayer/daily_offset/delete", HTTP_POST, [](AsyncWebServerRequest *request) {
+        String date = postValue(request, "date", getCurrentDateStr());
+        String key = dailyOffsetKeyFromDate(date);
+        if (key.length() == 0) {
+            request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_date\"}");
+            return;
+        }
+        PrayerTimesEngine::clearDailyOffsets(key);
+        forcePrayerRecalc();
+        sendOk(request);
+    });
+
+    server.on(AsyncURIMatcher::exact("/api/prayer/daily_offset"), HTTP_POST, [](AsyncWebServerRequest *request) {
         String date = postValue(request, "date", getCurrentDateStr());
         String key = dailyOffsetKeyFromDate(date);
         if (key.length() == 0) {
@@ -1564,18 +1576,6 @@ void startWebServer() {
             postValue(request, "isha", "0").toInt()
         };
         PrayerTimesEngine::setDailyOffsets(key, offsets);
-        forcePrayerRecalc();
-        sendOk(request);
-    });
-
-    server.on("/api/prayer/daily_offset/delete", HTTP_POST, [](AsyncWebServerRequest *request) {
-        String date = postValue(request, "date", getCurrentDateStr());
-        String key = dailyOffsetKeyFromDate(date);
-        if (key.length() == 0) {
-            request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_date\"}");
-            return;
-        }
-        PrayerTimesEngine::clearDailyOffsets(key);
         forcePrayerRecalc();
         sendOk(request);
     });
@@ -1827,7 +1827,32 @@ void startWebServer() {
     server.on("/api/gpio/mappings", HTTP_GET, [](AsyncWebServerRequest *request) {
         request->send(200, "application/json", getGpioMappingsJson());
     });
-    server.on("/api/gpio/input", HTTP_POST, [](AsyncWebServerRequest *request) {
+    server.on("/api/gpio/inputs/states", HTTP_GET, [](AsyncWebServerRequest *request) {
+        request->send(200, "application/json", getGpioInputStatesJson());
+    });
+    server.on(AsyncURIMatcher::exact("/api/gpio/input/delete"), HTTP_POST, [](AsyncWebServerRequest *request) {
+        int pin = postValue(request, "pin", "0").toInt();
+        Serial.printf("[WebServer] Delete GPIO input. Pin: %d\n", pin);
+        removeInputMapping(pin);
+        sendOk(request);
+    });
+    server.on(AsyncURIMatcher::exact("/api/gpio/input/trigger"), HTTP_POST, [](AsyncWebServerRequest *request) {
+        int pin = postValue(request, "pin", "0").toInt();
+        bool active = false;
+        String summary = "";
+        bool ok = triggerGpioInputPin((uint8_t)pin, &active, &summary);
+        if (!ok) {
+            request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid input pin\"}");
+            return;
+        }
+        DynamicJsonDocument doc(384);
+        doc["ok"] = true;
+        doc["pin"] = pin;
+        doc["active"] = active;
+        doc["summary"] = summary;
+        sendJson(request, doc);
+    });
+    server.on(AsyncURIMatcher::exact("/api/gpio/input"), HTTP_POST, [](AsyncWebServerRequest *request) {
         String name = postValue(request, "name", "");
         int pin = postValue(request, "pin", "0").toInt();
         String file = postValue(request, "file", "");
@@ -1840,43 +1865,18 @@ void startWebServer() {
         addInputMapping(name, pin, file, playDuration, repeatCount, outputPin, outputDuration, volume, outputPattern);
         sendOk(request);
     });
-    server.on("/api/gpio/input/delete", HTTP_POST, [](AsyncWebServerRequest *request) {
+    server.on(AsyncURIMatcher::exact("/api/gpio/output/delete"), HTTP_POST, [](AsyncWebServerRequest *request) {
         int pin = postValue(request, "pin", "0").toInt();
-        Serial.printf("[WebServer] Delete GPIO input. Pin: %d\n", pin);
-        removeInputMapping(pin);
+        removeOutputMapping(pin);
         sendOk(request);
     });
-    server.on("/api/gpio/inputs/states", HTTP_GET, [](AsyncWebServerRequest *request) {
-        request->send(200, "application/json", getGpioInputStatesJson());
-    });
-    server.on("/api/gpio/input/trigger", HTTP_POST, [](AsyncWebServerRequest *request) {
-        int pin = postValue(request, "pin", "0").toInt();
-        bool active = false;
-        String summary = "";
-        bool ok = triggerGpioInputPin((uint8_t)pin, &active, &summary);
-        if (!ok) {
-            request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid input pin\"}");
-            return;
-        }
-        DynamicJsonDocument doc(256);
-        doc["ok"] = true;
-        doc["pin"] = pin;
-        doc["active"] = active;
-        doc["summary"] = summary;
-        sendJson(request, doc);
-    });
-    server.on("/api/gpio/output", HTTP_POST, [](AsyncWebServerRequest *request) {
+    server.on(AsyncURIMatcher::exact("/api/gpio/output"), HTTP_POST, [](AsyncWebServerRequest *request) {
         addOutputMapping(
             postValue(request, "pin", "0").toInt(),
             postValue(request, "alert", ""),
             postValue(request, "duration", "5").toInt(),
             postValue(request, "mode", "continuous")
         );
-        sendOk(request);
-    });
-    server.on("/api/gpio/output/delete", HTTP_POST, [](AsyncWebServerRequest *request) {
-        int pin = postValue(request, "pin", "0").toInt();
-        removeOutputMapping(pin);
         sendOk(request);
     });
     server.on("/api/gpio/states", HTTP_GET, [](AsyncWebServerRequest *request) {
@@ -2761,7 +2761,7 @@ void startWebServer() {
     }, handleOtaUpload);
 
     // --- Event Logger APIs ---
-    server.on("/api/logs", HTTP_GET, [](AsyncWebServerRequest *request) {
+    server.on(AsyncURIMatcher::exact("/api/logs"), HTTP_GET, [](AsyncWebServerRequest *request) {
         int limit = 50;
         if (request->hasParam("limit")) {
             limit = request->getParam("limit")->value().toInt();

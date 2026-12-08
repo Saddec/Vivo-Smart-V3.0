@@ -1103,11 +1103,25 @@ bool triggerGpioInputPin(uint8_t pin, bool* outActive, String* outSummary) {
                 summary = "تم إيقاف محاكاة المدخل والمخرج المرتبط";
                 LOG_SYS("GPIO", "Manual virtual input OFF: Pin %d -> Out %d", pin, mapped->outputPin);
             }
+        } else if (mapped->file.length() == 0 && !isValidPin(mapped->outputPin)) {
+            // Mapped input with neither audio nor output yet: toggle virtual test state & inform user
+            virtualInputStates[pin] = !virtualInputStates[pin];
+            activeResult = virtualInputStates[pin];
+            summary = activeResult
+                ? "تم تنشيط اختبار المدخل (بدون صوت أو مخرج مرتبط - اضغط ⚙️ للربط)"
+                : "تم إيقاف اختبار المدخل";
+            LOG_SYS("GPIO", "Manual test mapped-empty input Pin %d -> %s", pin, activeResult ? "ACTIVE" : "IDLE");
         } else {
             // Pulse, Toggle, or Audio-only input: fire the exact configured input action immediately!
             executeInputTriggerUnlocked(*mapped, true);
             activeResult = (mapped->outputPin > 0 && mapped->outputPin < 49) ? pinOutputStates[mapped->outputPin] : true;
-            summary = "تم تنفيذ إجراء المدخل بنجاح";
+            if (mapped->outputPin > 0 && mapped->outputDurationSec == -1) {
+                summary = activeResult ? "تم تشغيل المخرج المرتبط بالمدخل" : "تم إيقاف المخرج المرتبط بالمدخل";
+            } else if (mapped->outputPin > 0 && mapped->outputDurationSec > 0) {
+                summary = "تم تشغيل المدخل ونبضة المخرج " + String(mapped->outputPin) + " لمدة " + String(mapped->outputDurationSec) + " ث";
+            } else {
+                summary = "تم تشغيل صوت المدخل بنجاح";
+            }
         }
     } else {
         // Unconfigured input pin: toggle virtual test state
