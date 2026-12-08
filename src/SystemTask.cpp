@@ -888,6 +888,7 @@ void checkPrayerTimes() {
                 LOG_PR("PRAYER", "Triggering Adhan play command for: %s, file: %s", prayerNames[i].c_str(), file.c_str());
                 sendPlayCommand(file.c_str(), 3, 0, 0);
                 setLedState(LED_ADHAN);
+                setOutputForAlert("أذان " + prayerNames[i] + " " + file, 0);
             }
         }
     }
@@ -910,6 +911,7 @@ void checkPrayerTimes() {
                     sendPlayCommand(iqamaFile.c_str(), 2, 0, 0);
                     iqamaPlayed[i] = true;
                     setLedState(LED_IQAMA);
+                    setOutputForAlert("إقامة " + prayerNames[i] + " " + iqamaFile, 0);
                 }
             } else {
                 iqamaPlayed[i] = true;
@@ -1000,13 +1002,13 @@ void systemTask(void *pvParameters) {
             startupAlertQueued = true;
             playStartupAlert();
         }
-        for (int step = 0; step < 20; ++step) {
+        for (int step = 0; step < 33; ++step) {
             checkGPIOInputs();
             checkOutputTimers();
             if (setupApActive) {
                 dnsServer.processNextRequest();
             }
-            vTaskDelay(50 / portTICK_PERIOD_MS);
+            vTaskDelay(30 / portTICK_PERIOD_MS);
         }
     }
 }

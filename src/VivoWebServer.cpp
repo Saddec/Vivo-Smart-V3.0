@@ -1836,7 +1836,8 @@ void startWebServer() {
         int outputPin = postValue(request, "outputPin", "0").toInt();
         int outputDuration = postValue(request, "outputDuration", "0").toInt();
         int volume = postValue(request, "volume", "20").toInt();
-        addInputMapping(name, pin, file, playDuration, repeatCount, outputPin, outputDuration, volume);
+        String outputPattern = postValue(request, "outputPattern", "continuous");
+        addInputMapping(name, pin, file, playDuration, repeatCount, outputPin, outputDuration, volume, outputPattern);
         sendOk(request);
     });
     server.on("/api/gpio/input/delete", HTTP_POST, [](AsyncWebServerRequest *request) {
@@ -1845,8 +1846,32 @@ void startWebServer() {
         removeInputMapping(pin);
         sendOk(request);
     });
+    server.on("/api/gpio/inputs/states", HTTP_GET, [](AsyncWebServerRequest *request) {
+        request->send(200, "application/json", getGpioInputStatesJson());
+    });
+    server.on("/api/gpio/input/trigger", HTTP_POST, [](AsyncWebServerRequest *request) {
+        int pin = postValue(request, "pin", "0").toInt();
+        bool active = false;
+        String summary = "";
+        bool ok = triggerGpioInputPin((uint8_t)pin, &active, &summary);
+        if (!ok) {
+            request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid input pin\"}");
+            return;
+        }
+        DynamicJsonDocument doc(256);
+        doc["ok"] = true;
+        doc["pin"] = pin;
+        doc["active"] = active;
+        doc["summary"] = summary;
+        sendJson(request, doc);
+    });
     server.on("/api/gpio/output", HTTP_POST, [](AsyncWebServerRequest *request) {
-        addOutputMapping(postValue(request, "pin", "0").toInt(), postValue(request, "alert", ""), postValue(request, "duration", "5").toInt());
+        addOutputMapping(
+            postValue(request, "pin", "0").toInt(),
+            postValue(request, "alert", ""),
+            postValue(request, "duration", "5").toInt(),
+            postValue(request, "mode", "continuous")
+        );
         sendOk(request);
     });
     server.on("/api/gpio/output/delete", HTTP_POST, [](AsyncWebServerRequest *request) {
@@ -1860,22 +1885,25 @@ void startWebServer() {
     server.on("/api/gpio/toggle", HTTP_POST, [](AsyncWebServerRequest *request) {
         int pin = postValue(request, "pin", "0").toInt();
         bool hasExplicitState = request->hasParam("state", true) || request->hasParam("state");
+        String mode = postValue(request, "mode", "");
+        int duration = postValue(request, "duration", "0").toInt();
         bool newState = false;
         bool ok = false;
         if (hasExplicitState) {
             newState = postBool(request, "state", false);
-            ok = setGpioOutputPin((uint8_t)pin, newState);
+            ok = setGpioOutputPin((uint8_t)pin, newState, mode, duration);
         } else {
-            ok = toggleGpioOutputPin((uint8_t)pin, &newState);
+            ok = toggleGpioOutputPin((uint8_t)pin, &newState, mode, duration);
         }
         if (!ok) {
             request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid output pin\"}");
             return;
         }
-        DynamicJsonDocument doc(128);
+        DynamicJsonDocument doc(192);
         doc["ok"] = true;
         doc["pin"] = pin;
         doc["state"] = newState;
+        doc["mode"] = getGpioOutputMode((uint8_t)pin);
         sendJson(request, doc);
     });
     server.on("/api/gpio/schedule/list", HTTP_GET, [](AsyncWebServerRequest *request) {
@@ -1886,6 +1914,7 @@ void startWebServer() {
         entry.name = postValue(request, "name", "");
         entry.pin = postValue(request, "pin", "0").toInt();
         entry.state = postBool(request, "state", true);
+        entry.mode = postValue(request, "mode", "continuous");
         entry.type = postValue(request, "type", "daily");
         entry.startHour = postValue(request, "startHour", "0").toInt();
         entry.startMin = postValue(request, "startMin", "0").toInt();

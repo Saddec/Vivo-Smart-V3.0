@@ -13,6 +13,7 @@ struct InputMapping {
     int repeatCount;
     uint8_t outputPin;
     int outputDurationSec; // 0 = active level, >0 = pulse duration, -1 = toggle
+    String outputPattern = "continuous"; // "continuous", "flasher", "fast_flash", "double_flash", "pulse", "soft_fade", "breathe", "heartbeat", "sos"
     int volume = 20;
     bool lastState;
 };
@@ -20,8 +21,9 @@ struct InputMapping {
 // ---- output mapping ----
 struct OutputMapping {
     uint8_t pin;
-    String alertFile;   // optional file associated with alert
+    String alertFile;   // alert name or file associated with alert
     int durationSec;    // default active duration
+    String mode = "continuous"; // operating pattern
 };
 
 // ---- GPIO schedule entry ----
@@ -29,6 +31,7 @@ struct GpioScheduleEntry {
     String name;
     uint8_t pin;
     bool state;             // HIGH or LOW
+    String mode = "continuous"; // operating pattern when state == true
     String type;            // "daily", "weekly", "monthly", "specific", "yearly"
     int startHour, startMin; // when to activate
     int endHour, endMin;     // when to deactivate (if 0-0 means indefinite until next schedule)
@@ -48,10 +51,10 @@ struct GpioScheduleEntry {
 void initGPIO();
 void checkGPIOInputs();
 void checkGpioSchedules();
-void addInputMapping(const String& name, int pin, const String& file, int playDuration, int repeatCount, int outputPin, int outputDuration, int volume = 20);
+void addInputMapping(const String& name, int pin, const String& file, int playDuration, int repeatCount, int outputPin, int outputDuration, int volume = 20, const String& outputPattern = "continuous");
 void removeInputMapping(int pin);
 void removeOutputMapping(int pin);
-void addOutputMapping(int pin, const String& alertFile, int durationSec);
+void addOutputMapping(int pin, const String& alertFile, int durationSec, const String& mode = "continuous");
 String getGpioMappingsJson();
 void setOutputForAlert(const String& alertName, int durationSec);
 void checkOutputTimers();
@@ -67,9 +70,14 @@ void triggerAlertOutput(uint8_t pin, const String& mode, const String& durationM
 void checkActiveAlertOutputs();
 
 // Manual GPIO output control & live state queries
-bool toggleGpioOutputPin(uint8_t pin, bool* outNewState = nullptr);
-bool setGpioOutputPin(uint8_t pin, bool state);
+bool toggleGpioOutputPin(uint8_t pin, bool* outNewState = nullptr, const String& mode = "", int durationSec = 0);
+bool setGpioOutputPin(uint8_t pin, bool state, const String& mode = "continuous", int durationSec = 0);
 bool getGpioOutputState(uint8_t pin);
+String getGpioOutputMode(uint8_t pin);
 String getGpioOutputStatesJson();
+
+// Manual GPIO input control / virtual trigger & live input state queries
+String getGpioInputStatesJson();
+bool triggerGpioInputPin(uint8_t pin, bool* outActive = nullptr, String* outSummary = nullptr);
 
 #endif

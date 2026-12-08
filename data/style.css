@@ -1825,4 +1825,90 @@ body.is-mobile.logged-in .mobile-header {
   filter: brightness(1.12);
 }
 
+.gpio-mode-select {
+  width: 100%;
+  background: rgba(8, 10, 26, 0.85);
+  color: #ffffff;
+  border: 1px solid rgba(0, 242, 254, 0.28);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+  font-family: inherit;
+  cursor: pointer;
+  outline: none;
+  margin: 0;
+}
+
+.gpio-mode-select:focus {
+  border-color: #00f2fe;
+  box-shadow: 0 0 8px rgba(0, 242, 254, 0.25);
+}
+
+.gpio-mode-pill {
+  font-size: 11px;
+  background: rgba(155, 89, 182, 0.22);
+  color: #d2a8ff;
+  padding: 2px 7px;
+  border-radius: 8px;
+  border: 1px solid rgba(155, 89, 182, 0.45);
+}
+
+.gpio-pin-card.is-input-active {
+  border-color: rgba(243, 156, 18, 0.7);
+  box-shadow: 0 0 18px rgba(243, 156, 18, 0.22);
+  background: rgba(54, 38, 16, 0.55);
+}
+
+.gpio-trigger-btn {
+  width: 100%;
+  height: 38px;
+  border: none;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  transition: all 0.2s ease;
+  background: linear-gradient(135deg, #f39c12, #e67e22);
+  color: #0b1021;
+  box-shadow: 0 4px 12px rgba(243, 156, 18, 0.28);
+}
+
+.gpio-trigger-btn.is-active {
+  background: linear-gradient(135deg, #e74c3c, #c0392b);
+  color: #ffffff;
+  box-shadow: 0 4px 12px rgba(231, 76, 60, 0.35);
+}
+
+.gpio-trigger-btn:hover {
+  transform: translateY(-1px);
+  filter: brightness(1.1);
+}
+
+.gpio-input-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.gpio-mini-cfg-btn {
+  height: 38px;
+  padding: 0 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+  cursor: pointer;
+  font-size: 13px;
+  transition: all 0.2s ease;
+}
+
+.gpio-mini-cfg-btn:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+
 

@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="/all.min.css">   <!-- نسخة محلية كاحتياطي -->
-  <link rel="stylesheet" href="/style.css?v=3.23">
+  <link rel="stylesheet" href="/style.css?v=3.24">
   <link href="https://fonts.googleapis.com/css2?family=Amiri:ital,wght@0,400;0,700;1,400;1,700&family=Cairo:wght@300;400;500;600;700;800;900&family=Tajawal:wght@400;500;700;800;900&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" media="print" onload="this.media='all'">
 </head>
@@ -584,8 +584,14 @@
               <label>طريقة عمل المخرج</label>
               <select id="singleAlertGpioMode">
                 <option value="continuous">مستمر (Continuous HIGH)</option>
-                <option value="flasher">متقطع فلاشر (Flasher)</option>
-                <option value="pulse">نبضة امبلس (Pulse)</option>
+                <option value="flasher">فلاشر عادي (Flasher)</option>
+                <option value="fast_flash">فلاشر سريع (Fast Strobe)</option>
+                <option value="double_flash">وميض مزدوج (Double Flash)</option>
+                <option value="pulse">نبضة إمبلس (Pulse)</option>
+                <option value="soft_fade">تشغيل ناعم تدريجي (Soft Fade-In)</option>
+                <option value="breathe">تنفس ناعم (Smooth Breathe)</option>
+                <option value="heartbeat">نبض قلب ناعم (Soft Heartbeat)</option>
+                <option value="sos">طوارئ (SOS)</option>
               </select>
               <label>مدة تفعيل المخرج</label>
               <select id="singleAlertGpioDurationMode" onchange="toggleAlertGpioDurationFields('singleAlert')">
@@ -625,13 +631,27 @@
       <div class="glass-card" style="margin-bottom: 18px;">
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
           <div>
-            <h3 style="margin:0; color:#00f2fe;"><i class="fas fa-bolt"></i> التحكم اليدوي الفوري بالمخارج (Toggle)</h3>
-            <small style="color:rgba(255,255,255,0.7);">اضغط على زر أي منفذ لتغيير حالته فوراً (تشغيل/إيقاف) حتى لو كان مرتبطاً بجدول زمني محدد.</small>
+            <h3 style="margin:0; color:#00f2fe;"><i class="fas fa-bolt"></i> التحكم اليدوي الفوري بالمخارج (Outputs)</h3>
+            <small style="color:rgba(255,255,255,0.7);">اختر نمط التشغيل (مستمر، فلاشر، نبضة، تشغيل ناعم، تنفس...) واضغط لتشغيل أو إيقاف أي مخرج فوراً.</small>
           </div>
-          <button type="button" class="btn btn-secondary" onclick="loadGpioStates()" style="padding:7px 14px; font-size:13px;"><i class="fas fa-sync-alt"></i> تحديث الحالة</button>
+          <button type="button" class="btn btn-secondary" onclick="loadGpioStates()" style="padding:7px 14px; font-size:13px;"><i class="fas fa-sync-alt"></i> تحديث المخارج</button>
         </div>
         <div id="gpioQuickControlGrid" class="gpio-quick-grid">
           <p style="opacity:0.7; text-align:center; width:100%;">جاري تحميل حالة المخارج...</p>
+        </div>
+      </div>
+
+      <!-- لوحة التحكم والاختبار الفوري للمدخلات -->
+      <div class="glass-card" style="margin-bottom: 18px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
+          <div>
+            <h3 style="margin:0; color:#f39c12;"><i class="fas fa-sign-in-alt"></i> التحكم والاختبار الفوري للمدخلات (Inputs)</h3>
+            <small style="color:rgba(255,255,255,0.7);">متابعة الحالة الحية للمدخلات مع زر تشغيل ومحاكاة فورية لتجربة الصوت والمخرج المرتبط بكل مدخل.</small>
+          </div>
+          <button type="button" class="btn btn-secondary" onclick="loadGpioInputStates()" style="padding:7px 14px; font-size:13px;"><i class="fas fa-sync-alt"></i> تحديث المدخلات</button>
+        </div>
+        <div id="gpioInputQuickControlGrid" class="gpio-quick-grid">
+          <p style="opacity:0.7; text-align:center; width:100%;">جاري تحميل حالة المدخلات...</p>
         </div>
       </div>
 
@@ -676,6 +696,18 @@
             <option value="pulse">نبضة مؤقتة (Pulse Timer)</option>
             <option value="-1">تبديل الحالة عند كل نبضة (Toggle)</option>
           </select>
+          <label>نمط تشغيل المخرج المرتبط</label>
+          <select id="gpioInputOutputPattern">
+            <option value="continuous">مستمر (Continuous HIGH)</option>
+            <option value="flasher">فلاشر عادي (Flasher)</option>
+            <option value="fast_flash">فلاشر سريع (Fast Strobe)</option>
+            <option value="double_flash">وميض مزدوج (Double Flash)</option>
+            <option value="pulse">نبضة إمبلس (Pulse)</option>
+            <option value="soft_fade">تشغيل ناعم تدريجي (Soft Fade-In)</option>
+            <option value="breathe">تنفس ناعم (Smooth Breathe)</option>
+            <option value="heartbeat">نبض قلب ناعم (Soft Heartbeat)</option>
+            <option value="sos">طوارئ (SOS)</option>
+          </select>
           <div id="gpioInputPulseContainer" style="display:none; margin-top:10px;">
             <label>مدة تفعيل النبضة بالثواني</label>
             <input type="number" id="gpioInputOutputDuration" value="5" min="1">
@@ -697,6 +729,18 @@
           <select id="gpioSchedState">
             <option value="1">تشغيل (HIGH)</option>
             <option value="0">إيقاف (LOW)</option>
+          </select>
+          <label>نمط تشغيل المخرج</label>
+          <select id="gpioSchedMode">
+            <option value="continuous">مستمر (Continuous HIGH)</option>
+            <option value="flasher">فلاشر عادي (Flasher)</option>
+            <option value="fast_flash">فلاشر سريع (Fast Strobe)</option>
+            <option value="double_flash">وميض مزدوج (Double Flash)</option>
+            <option value="pulse">نبضة إمبلس (Pulse)</option>
+            <option value="soft_fade">تشغيل ناعم تدريجي (Soft Fade-In)</option>
+            <option value="breathe">تنفس ناعم (Smooth Breathe)</option>
+            <option value="heartbeat">نبض قلب ناعم (Soft Heartbeat)</option>
+            <option value="sos">طوارئ (SOS)</option>
           </select>
           <label>النوع</label>
           <select id="gpioSchedType" onchange="toggleScheduleFields('gpioSched')">
@@ -734,12 +778,30 @@
 
       <div id="sub-gpio-mapping" class="sub-tab-content" style="display:none">
         <div class="glass-card">
-          <h3>ربط مخرج تلقائي مع تنبيه</h3>
+          <h3><i class="fas fa-link"></i> ربط مخرج تلقائي مع تنبيه</h3>
           <label>الدبوس</label>
           <select id="outputPin"></select>
-          <label>اسم التنبيه المرتبط</label>
-          <input type="text" id="outputAlert" placeholder="مثال: alert.mp3">
-          <label>المدة (ثواني)</label><input type="number" id="outputDuration" value="5">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:6px;">
+            <label style="margin:0;">اسم التنبيه المرتبط</label>
+            <button type="button" class="btn btn-secondary" onclick="refreshOutputAlertDropdown()" style="padding:3px 10px; font-size:12px;"><i class="fas fa-sync-alt"></i> تحديث القائمة</button>
+          </div>
+          <select id="outputAlert" onchange="onOutputAlertSelectChange()">
+            <option value="">-- جاري تحميل التنبيهات --</option>
+          </select>
+          <input type="text" id="outputAlertCustom" placeholder="اكتب اسم التنبيه أو الملف..." style="display:none; margin-top:8px;">
+          <label>نمط تشغيل المخرج</label>
+          <select id="outputMode">
+            <option value="continuous">مستمر (Continuous HIGH)</option>
+            <option value="flasher">فلاشر عادي (Flasher)</option>
+            <option value="fast_flash">فلاشر سريع (Fast Strobe)</option>
+            <option value="double_flash">وميض مزدوج (Double Flash)</option>
+            <option value="pulse">نبضة إمبلس (Pulse)</option>
+            <option value="soft_fade">تشغيل ناعم تدريجي (Soft Fade-In)</option>
+            <option value="breathe">تنفس ناعم (Smooth Breathe)</option>
+            <option value="heartbeat">نبض قلب ناعم (Soft Heartbeat)</option>
+            <option value="sos">طوارئ (SOS)</option>
+          </select>
+          <label>المدة (ثواني)</label><input type="number" id="outputDuration" value="5" min="1">
           <button class="btn" onclick="saveOutputMapping()"><i class="fas fa-save"></i> حفظ</button>
         </div>
       </div>
@@ -1242,8 +1304,14 @@
               <label>طريقة عمل المخرج</label>
               <select id="playlistSchedGpioMode">
                 <option value="continuous">مستمر (Continuous HIGH)</option>
-                <option value="flasher">متقطع فلاشر (Flasher)</option>
-                <option value="pulse">نبضة امبلس (Pulse)</option>
+                <option value="flasher">فلاشر عادي (Flasher)</option>
+                <option value="fast_flash">فلاشر سريع (Fast Strobe)</option>
+                <option value="double_flash">وميض مزدوج (Double Flash)</option>
+                <option value="pulse">نبضة إمبلس (Pulse)</option>
+                <option value="soft_fade">تشغيل ناعم تدريجي (Soft Fade-In)</option>
+                <option value="breathe">تنفس ناعم (Smooth Breathe)</option>
+                <option value="heartbeat">نبض قلب ناعم (Soft Heartbeat)</option>
+                <option value="sos">طوارئ (SOS)</option>
               </select>
               <label>مدة تفعيل المخرج</label>
               <select id="playlistSchedGpioDurationMode" onchange="toggleAlertGpioDurationFields('playlistSched')">
@@ -1521,6 +1589,6 @@
     </div>
   </main>
 
-  <script src="/script.js?v=3.23"></script>
+  <script src="/script.js?v=3.24"></script>
 </body>
 </html>

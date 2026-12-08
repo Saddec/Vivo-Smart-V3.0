@@ -406,6 +406,8 @@ void MaghribManager::checkAndTrigger() {
                     wday, alert.volume, (unsigned long)playDuration);
             audioManager.setAudioDescription("إذاعة قبل المغرب");
             sendPlayCommand(alert.fileName.c_str(), 1, 0, alert.volume, playDuration);
+            extern void setOutputForAlert(const String& alertName, int durationSec);
+            setOutputForAlert("تنبيه المغرب " + alert.fileName, 0);
             triggeredToday = true;
         } else {
             String clean = alert.fileName;
@@ -425,6 +427,8 @@ void MaghribManager::checkAndTrigger() {
                         wday, alert.fileName.c_str(), alert.durationSec, _offsetMin, alert.volume);
                 audioManager.setAudioDescription("تنبيه قبل المغرب: " + alert.fileName);
                 sendPlayCommand(alert.fileName.c_str(), 1, 0, alert.volume, alert.loopDuration);
+                extern void setOutputForAlert(const String& alertName, int durationSec);
+                setOutputForAlert("تنبيه المغرب " + alert.fileName, 0);
                 triggeredToday = true;
             }
         }
