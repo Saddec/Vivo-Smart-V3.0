@@ -47,37 +47,41 @@ static String wifiConnectSsid = "";
 static String wifiConnectPass = "";
 
 static void wifiConnectTask(void *pvParameters) {
-    bool apAlreadyRunning = (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA);
-    if (!apAlreadyRunning) {
-        WiFi.mode(WIFI_STA);
+    (void)pvParameters;
+    // Inner scope guarantees String/Preferences destructors run before vTaskDelete(NULL)
+    {
+        bool apAlreadyRunning = (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA);
+        if (!apAlreadyRunning) {
+            WiFi.mode(WIFI_STA);
+        }
+        WiFi.disconnect(false);
+        vTaskDelay(pdMS_TO_TICKS(100));
+
+        Preferences prefs;
+        prefs.begin("network", true);
+        bool useDhcp = prefs.getBool("dhcp", false);
+        String ipStr = prefs.getString("ip", "192.168.1.100");
+        String gwStr = prefs.getString("gw", "192.168.1.1");
+        String maskStr = prefs.getString("mask", "255.255.255.0");
+        String dnsStr = prefs.getString("dns", "8.8.8.8");
+        prefs.end();
+
+        if (useDhcp) {
+            WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE);
+        } else {
+            IPAddress ip, gateway, subnet, dns;
+            ip.fromString(ipStr);
+            gateway.fromString(gwStr);
+            subnet.fromString(maskStr);
+            dns.fromString(dnsStr);
+            WiFi.config(ip, gateway, subnet, dns, gateway);
+        }
+
+        WiFi.setSleep(false);
+        WiFi.begin(wifiConnectSsid.c_str(), wifiConnectPass.c_str());
+        WiFi.enableIpV6();
+        wifiConnectPending = false;
     }
-    WiFi.disconnect(false);
-    vTaskDelay(pdMS_TO_TICKS(100));
-
-    Preferences prefs;
-    prefs.begin("network", true);
-    bool useDhcp = prefs.getBool("dhcp", false);
-    String ipStr = prefs.getString("ip", "192.168.1.100");
-    String gwStr = prefs.getString("gw", "192.168.1.1");
-    String maskStr = prefs.getString("mask", "255.255.255.0");
-    String dnsStr = prefs.getString("dns", "8.8.8.8");
-    prefs.end();
-
-    if (useDhcp) {
-        WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE);
-    } else {
-        IPAddress ip, gateway, subnet, dns;
-        ip.fromString(ipStr);
-        gateway.fromString(gwStr);
-        subnet.fromString(maskStr);
-        dns.fromString(dnsStr);
-        WiFi.config(ip, gateway, subnet, dns, gateway);
-    }
-
-    WiFi.setSleep(false);
-    WiFi.begin(wifiConnectSsid.c_str(), wifiConnectPass.c_str());
-    WiFi.enableIpV6();
-    wifiConnectPending = false;
     vTaskDelete(NULL);
 }
 #define MAX_ACTIVE_SESSIONS 6
@@ -730,26 +734,30 @@ static String calendarMonthPath(int year, int month) {
 }
 
 static void calendarDownloadTask(void *pvParameters) {
-    int year = 0, month = 0, method = 0;
-    String country, city;
-    if (calendarJobMutex && xSemaphoreTake(calendarJobMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
-        year = calendarJob.year;
-        month = calendarJob.month;
-        method = calendarJob.method;
-        country = calendarJob.country;
-        city = calendarJob.city;
-        xSemaphoreGive(calendarJobMutex);
-    }
+    (void)pvParameters;
+    // Inner scope guarantees String destructors run before vTaskDelete(NULL)
+    {
+        int year = 0, month = 0, method = 0;
+        String country, city;
+        if (calendarJobMutex && xSemaphoreTake(calendarJobMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+            year = calendarJob.year;
+            month = calendarJob.month;
+            method = calendarJob.method;
+            country = calendarJob.country;
+            city = calendarJob.city;
+            xSemaphoreGive(calendarJobMutex);
+        }
 
-    bool ok = downloadCalendarMonth(year, month, country, city, method);
-    if (calendarJobMutex && xSemaphoreTake(calendarJobMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
-        calendarJob.ok = ok;
-        calendarJob.error = ok ? "" : calendarDownloadError;
-        calendarJob.done = true;
-        calendarJob.busy = false;
-        xSemaphoreGive(calendarJobMutex);
+        bool ok = downloadCalendarMonth(year, month, country, city, method);
+        if (calendarJobMutex && xSemaphoreTake(calendarJobMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+            calendarJob.ok = ok;
+            calendarJob.error = ok ? "" : calendarDownloadError;
+            calendarJob.done = true;
+            calendarJob.busy = false;
+            xSemaphoreGive(calendarJobMutex);
+        }
+        forcePrayerRecalc();
     }
-    forcePrayerRecalc();
     vTaskDelete(NULL);
 }
 

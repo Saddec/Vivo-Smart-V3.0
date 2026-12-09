@@ -89,14 +89,15 @@ function apiGet(url, fallback = {}, retries = 1, timeoutMs = 6000) {
     const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
     return fetch(url, { headers, signal: controller ? controller.signal : undefined })
       .then((response) => {
-        if (timer) clearTimeout(timer);
         if (!response.ok) throw new Error(`${response.status} ${url}`);
         return response.json();
       })
       .catch((err) => {
-        if (timer) clearTimeout(timer);
         console.warn('GET failed:', url, err);
         throw err;
+      })
+      .finally(() => {
+        if (timer) clearTimeout(timer);
       });
   }).catch(() => {
     if (retries > 0) {
@@ -129,16 +130,14 @@ function apiPost(url, data = {}, timeoutMs = 8000) {
       body: body,
       signal: controller ? controller.signal : undefined
     }).then((response) => {
-      if (timer) clearTimeout(timer);
       if (response.status === 401) {
         doLogout();
         throw new Error(`unauthorized ${url}`);
       }
       if (!response.ok) throw new Error(`${response.status} ${url}`);
       return response.json().catch(() => ({}));
-    }).catch((err) => {
+    }).finally(() => {
       if (timer) clearTimeout(timer);
-      throw err;
     });
   });
 }

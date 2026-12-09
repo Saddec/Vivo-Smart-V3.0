@@ -63,8 +63,9 @@ void updatePresenceGeneralSettings(
 String getPresenceConfigJson();
 bool savePresenceConfigFromJson(const String& json);
 String getPresenceStatusJson();
-String scanNetworkDevicesJson();
-void triggerNetworkScanAsync();
+String scanNetworkDevicesJson(bool stopWhenAllTrackedFound = false);
+void triggerNetworkScanAsync(bool forPresenceOnly = false);
+bool isNetworkScanRunning();
 String getNetworkDevicesJson();
 void triggerBleScanAsync(int durationSeconds = 2);
 String getDiscoveredBleDevicesJson();

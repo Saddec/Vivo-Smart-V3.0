@@ -254,8 +254,8 @@ void maintainWiFi() {
         if (nowMs - wifiConnectedAt >= 30000 && (lastGwKeepaliveMs == 0 || nowMs - lastGwKeepaliveMs >= 60000)) {
             if (audioManager.getState() == AUDIO_IDLE && !setupApActive) {
                 lastGwKeepaliveMs = nowMs;
-                // If any web/app client communicated recently, Wi-Fi is proven alive -> never trigger false disconnect
-                if (g_lastWebActivityMs > 0 && (nowMs - g_lastWebActivityMs) < 60000UL) {
+                // If any web/app client communicated recently or NetScan is churning ARP, skip false gateway warning
+                if ((g_lastWebActivityMs > 0 && (nowMs - g_lastWebActivityMs) < 60000UL) || isNetworkScanRunning()) {
                     gwFailStreak = 0;
                 } else {
                     IPAddress gw = WiFi.gatewayIP();

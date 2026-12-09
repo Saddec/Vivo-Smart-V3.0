@@ -597,10 +597,24 @@ struct DiscoveredNetworkDevice {
     String type;
 };
 
-String scanNetworkDevicesJson() {
+String scanNetworkDevicesJson(bool stopWhenAllTrackedFound) {
     std::vector<DiscoveredNetworkDevice> list;
     if (WiFi.status() != WL_CONNECTED && WiFi.getMode() == WIFI_MODE_NULL) {
         return "[]";
+    }
+
+    // Collect tracked non-gateway MACs so background Presence sweeps can stop early once found
+    std::vector<String> targetMacs;
+    if (stopWhenAllTrackedFound) {
+        lockPresence();
+        for (uint8_t d = 0; d < currentConfig.deviceCount; d++) {
+            if (currentConfig.devices[d].enabled && !currentConfig.devices[d].isGateway && strlen(currentConfig.devices[d].mac) > 0) {
+                String m = String(currentConfig.devices[d].mac);
+                m.toLowerCase();
+                targetMacs.push_back(m);
+            }
+        }
+        unlockPresence();
     }
 
     IPAddress myIp = WiFi.localIP();
@@ -637,6 +651,7 @@ String scanNetworkDevicesJson() {
         WiFiUDP udp;
         if (udp.begin(0)) {
             std::vector<SafeArpEntry> arpSnap;
+            int batchNum = 0;
             for (int i = 1; i <= 254; i += 4) {
                 if (WiFi.status() != WL_CONNECTED) break;
                 int endBatch = (i + 3 <= 254) ? (i + 3) : 254;
@@ -644,6 +659,13 @@ String scanNetworkDevicesJson() {
                     IPAddress pingIp(myIp[0], myIp[1], myIp[2], h);
                     if (pingIp == myIp) continue;
                     udp.beginPacket(pingIp, 9);
+                    udp.write(0);
+                    udp.endPacket();
+                }
+                // Keep gateway ARP entry warm every 8 batches so router/browser traffic never stalls
+                batchNum++;
+                if ((batchNum % 8 == 0) && gwIp != IPAddress(0,0,0,0) && gwIp != myIp) {
+                    udp.beginPacket(gwIp, 9);
                     udp.write(0);
                     udp.endPacket();
                 }
@@ -680,6 +702,25 @@ String scanNetworkDevicesJson() {
                         dev.type = "sta";
                         list.push_back(dev);
                     }
+                }
+
+                // Early exit during background Presence sweep once all tracked devices are found
+                if (stopWhenAllTrackedFound && !targetMacs.empty()) {
+                    bool allFound = true;
+                    for (const auto& tm : targetMacs) {
+                        bool foundThis = false;
+                        for (const auto& item : list) {
+                            if (item.mac.equalsIgnoreCase(tm)) {
+                                foundThis = true;
+                                break;
+                            }
+                        }
+                        if (!foundThis) {
+                            allFound = false;
+                            break;
+                        }
+                    }
+                    if (allFound) break;
                 }
             }
             udp.stop();
@@ -753,21 +794,34 @@ String scanNetworkDevicesJson() {
 static SemaphoreHandle_t netScanMutex = NULL;
 static String cachedNetScanJson = "[]";
 static volatile bool netScanRunning = false;
+static volatile bool netScanPresenceOnly = false;
+
+bool isNetworkScanRunning() {
+    return netScanRunning;
+}
 
 static void networkScanTask(void *pvParam) {
-    String result = scanNetworkDevicesJson();
-    if (netScanMutex == NULL) netScanMutex = xSemaphoreCreateMutex();
-    if (xSemaphoreTake(netScanMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
-        cachedNetScanJson = result;
-        xSemaphoreGive(netScanMutex);
+    (void)pvParam;
+    // Inner scope guarantees ~String() runs BEFORE vTaskDelete(NULL) (prevents ~420 B/min heap leak!)
+    {
+        bool earlyExit = netScanPresenceOnly;
+        String result = scanNetworkDevicesJson(earlyExit);
+        if (!earlyExit) {
+            if (netScanMutex == NULL) netScanMutex = xSemaphoreCreateMutex();
+            if (xSemaphoreTake(netScanMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+                cachedNetScanJson = result;
+                xSemaphoreGive(netScanMutex);
+            }
+        }
     }
     netScanRunning = false;
     vTaskDelete(NULL);
 }
 
-void triggerNetworkScanAsync() {
+void triggerNetworkScanAsync(bool forPresenceOnly) {
     if (netScanRunning) return;
     if (netScanMutex == NULL) netScanMutex = xSemaphoreCreateMutex();
+    netScanPresenceOnly = forPresenceOnly;
     netScanRunning = true;
     BaseType_t ok = xTaskCreatePinnedToCore(networkScanTask, "NetScan", 6144, NULL, 1, NULL, 0);
     if (ok != pdPASS) {
@@ -1065,9 +1119,9 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
 
     // Trigger background NetScan whenever audio is idle (runs gently in Core-0 background task so Web UI stays responsive)
     if (needSweep && audioManager.getState() == AUDIO_IDLE &&
-        myIp != IPAddress(0,0,0,0) && (lastSubnetSweepTime == 0 || (now - lastSubnetSweepTime >= 60000UL))) {
+        myIp != IPAddress(0,0,0,0) && (lastSubnetSweepTime == 0 || (now - lastSubnetSweepTime >= 90000UL))) {
         lastSubnetSweepTime = now;
-        triggerNetworkScanAsync();
+        triggerNetworkScanAsync(true);
     }
 }
 
