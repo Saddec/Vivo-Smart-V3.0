@@ -10550,7 +10550,8 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
               Expanded(
                 child: Text(
                   'كشف الحضور والترحيب الذكي (متعدد الأجهزة)',
-                  style: GoogleFonts.cairo(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
+                  style: GoogleFonts.cairo(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15),
+                  maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
@@ -10579,16 +10580,19 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Row(
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 2,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
-                          Text('حالة النظام العامة: ', style: GoogleFonts.cairo(color: Colors.white70, fontSize: 12)),
+                          Text('حالة النظام العامة:', style: GoogleFonts.cairo(color: Colors.white70, fontSize: 12)),
                           Text(stateTitle, style: GoogleFonts.cairo(color: stateColor, fontWeight: FontWeight.bold, fontSize: 13)),
                         ],
                       ),
-                      const SizedBox(height: 2),
+                      const SizedBox(height: 4),
                       Text(
-                        'آخر رصد: ${(lastSeenMs / 1000).toStringAsFixed(0)} ثانية  |  الأجهزة المعرفة: ${devices.length} / 8${inQuietHours ? '  |  ساعات الهدوء مفعّلة' : ''}',
-                        style: const TextStyle(color: Colors.white54, fontSize: 11),
+                        'آخر رصد: ${(lastSeenMs / 1000).toStringAsFixed(0)} ث  •  الأجهزة: ${devices.length} / 8${inQuietHours ? '  •  ساعات الهدوء مفعّلة' : ''}',
+                        style: GoogleFonts.cairo(color: Colors.white60, fontSize: 11),
                       ),
                     ],
                   ),
@@ -10716,14 +10720,8 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
             Row(
               children: [
                 Expanded(
-                  child: ListTile(
-                    tileColor: Colors.white.withOpacity(0.04),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                    title: Text('من الساعة:', style: GoogleFonts.cairo(color: Colors.white60, fontSize: 12)),
-                    trailing: Text(
-                      '${_quietStart.format(context)}',
-                      style: GoogleFonts.cairo(color: const Color(0xFF00F2FE), fontWeight: FontWeight.bold, fontSize: 14),
-                    ),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
                     onTap: () async {
                       final picked = await showTimePicker(context: context, initialTime: _quietStart);
                       if (picked != null) {
@@ -10732,18 +10730,40 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
                         });
                       }
                     },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withOpacity(0.05),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: Colors.white12),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('من الساعة', style: GoogleFonts.cairo(color: Colors.white60, fontSize: 11)),
+                          const SizedBox(height: 4),
+                          Row(
+                            children: [
+                              const Icon(Icons.access_time, color: Color(0xFF00F2FE), size: 15),
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: Text(
+                                  _quietStart.format(context),
+                                  style: GoogleFonts.cairo(color: const Color(0xFF00F2FE), fontWeight: FontWeight.bold, fontSize: 14),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 10),
                 Expanded(
-                  child: ListTile(
-                    tileColor: Colors.white.withOpacity(0.04),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                    title: Text('إلى الساعة:', style: GoogleFonts.cairo(color: Colors.white60, fontSize: 12)),
-                    trailing: Text(
-                      '${_quietEnd.format(context)}',
-                      style: GoogleFonts.cairo(color: const Color(0xFF00F2FE), fontWeight: FontWeight.bold, fontSize: 14),
-                    ),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
                     onTap: () async {
                       final picked = await showTimePicker(context: context, initialTime: _quietEnd);
                       if (picked != null) {
@@ -10752,6 +10772,34 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
                         });
                       }
                     },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withOpacity(0.05),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: Colors.white12),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('إلى الساعة', style: GoogleFonts.cairo(color: Colors.white60, fontSize: 11)),
+                          const SizedBox(height: 4),
+                          Row(
+                            children: [
+                              const Icon(Icons.access_time, color: Color(0xFF00F2FE), size: 15),
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: Text(
+                                  _quietEnd.format(context),
+                                  style: GoogleFonts.cairo(color: const Color(0xFF00F2FE), fontWeight: FontWeight.bold, fontSize: 14),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
               ],
@@ -10783,28 +10831,35 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
 
           // Devices Header & Add Button
           Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'الأجهزة المعرفة للترحيب (${devices.length} / 8)',
-                    style: GoogleFonts.cairo(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15),
-                  ),
-                  Text(
-                    'لكل شخص ملف ترحيبي وصوت مخصص',
-                    style: GoogleFonts.cairo(color: const Color(0xFFADCCFF), fontSize: 11),
-                  ),
-                ],
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'الأجهزة المعرفة للترحيب (${devices.length} / 8)',
+                      style: GoogleFonts.cairo(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14),
+                      softWrap: true,
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'لكل شخص ملف ترحيبي وصوت مخصص',
+                      style: GoogleFonts.cairo(color: const Color(0xFFADCCFF), fontSize: 11),
+                      softWrap: true,
+                    ),
+                  ],
+                ),
               ),
+              const SizedBox(width: 10),
               ElevatedButton.icon(
                 onPressed: devices.length >= 8 ? null : () => _showAddOrEditPresenceDeviceDialog(),
-                icon: const Icon(Icons.add_circle, size: 18),
+                icon: const Icon(Icons.add_circle, size: 17),
                 label: Text('إضافة جهاز', style: GoogleFonts.cairo(fontSize: 12, fontWeight: FontWeight.bold)),
                 style: ElevatedButton.styleFrom(
                   backgroundColor: const Color(0xFFBF5AF2),
                   foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                 ),
               ),
@@ -10858,7 +10913,6 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
                     devState = 0;
                   }
                 }
-                final devRssi = (dev['lastRssi'] as num?)?.toInt() ?? -100;
                 final devIp = (dev['lastIp'] ?? '').toString().trim();
                 final devSeenMs = (dev['lastSeenMs'] as num?)?.toInt() ?? 0;
 
@@ -10886,12 +10940,6 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
                     seenText = 'آخر رصد: ${secs ~/ 3600} س';
                   }
                 }
-
-                final List<String> devDetails = [];
-                if (devMac.isNotEmpty) devDetails.add('MAC: $devMac');
-                if (devIp.isNotEmpty) devDetails.add('IP: $devIp');
-                if (devRssi > -100) devDetails.add('$devRssi dBm');
-                if (seenText.isNotEmpty) devDetails.add(seenText);
 
                 return Container(
                   padding: const EdgeInsets.all(14),
@@ -10934,6 +10982,7 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
                                         overflow: TextOverflow.ellipsis,
                                       ),
                                     ),
+                                    const SizedBox(width: 6),
                                     Container(
                                       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                                       decoration: BoxDecoration(
@@ -10947,11 +10996,29 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
                                     ),
                                   ],
                                 ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  devDetails.join(' | '),
-                                  style: const TextStyle(color: Colors.white54, fontSize: 11),
-                                  textDirection: TextDirection.ltr,
+                                const SizedBox(height: 4),
+                                Wrap(
+                                  spacing: 10,
+                                  runSpacing: 2,
+                                  children: [
+                                    if (devMac.isNotEmpty)
+                                      Text(
+                                        'MAC: $devMac',
+                                        style: const TextStyle(color: Colors.white60, fontSize: 11),
+                                        textDirection: TextDirection.ltr,
+                                      ),
+                                    if (devIp.isNotEmpty)
+                                      Text(
+                                        'IP: $devIp',
+                                        style: const TextStyle(color: Color(0xFF00FFCC), fontSize: 11),
+                                        textDirection: TextDirection.ltr,
+                                      ),
+                                    if (seenText.isNotEmpty)
+                                      Text(
+                                        seenText,
+                                        style: GoogleFonts.cairo(color: Colors.white54, fontSize: 11),
+                                      ),
+                                  ],
                                 ),
                               ],
                             ),
