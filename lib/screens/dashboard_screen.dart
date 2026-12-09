@@ -10102,8 +10102,6 @@ class _PresenceSettingsCard extends ConsumerStatefulWidget {
 class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
   bool _initialized = false;
   bool _enabled = false;
-  int _mode = 0; // 0=Hybrid, 1=BLE, 2=WiFi
-  int _rssiThreshold = -70;
   int _volume = 20;
   final TextEditingController _cooldownController = TextEditingController(text: '30');
   final TextEditingController _vacateController = TextEditingController(text: '3');
@@ -10142,8 +10140,6 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
     if (_initialized) return;
     if (config.isEmpty) return;
     _enabled = config['enabled'] == true || config['enabled'] == 1 || config['enabled'] == 'true';
-    _mode = (config['mode'] as num?)?.toInt() ?? 0;
-    _rssiThreshold = (config['rssiThresh'] as num?)?.toInt() ?? -70;
     _volume = (config['volume'] as num?)?.toInt() ?? 20;
     _cooldownController.text = ((config['cooldownMinutes'] as num?)?.toInt() ?? 30).toString();
     _vacateController.text = ((config['vacateMinutes'] as num?)?.toInt() ?? 3).toString();
@@ -10160,8 +10156,8 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
   Future<void> _handleSaveGlobal() async {
     final cfg = {
       'enabled': _enabled ? 1 : 0,
-      'mode': _mode,
-      'rssiThresh': _rssiThreshold,
+      'mode': 2,
+      'rssiThresh': -70,
       'volume': _volume,
       'cooldownMinutes': int.tryParse(_cooldownController.text.trim()) ?? 30,
       'vacateMinutes': int.tryParse(_vacateController.text.trim()) ?? 3,
@@ -10262,58 +10258,30 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
                         ),
                       ),
                       const SizedBox(height: 8),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: OutlinedButton.icon(
-                              onPressed: () async {
-                                ref.read(presenceProvider.notifier).scanBle();
-                                final selected = await _showBleScanPickerModal();
-                                if (selected != null) {
-                                  setDialogState(() {
-                                    macController.text = (selected['mac'] ?? '').toString();
-                                    final dName = (selected['name'] ?? '').toString();
-                                    if (nameController.text.isEmpty && dName.isNotEmpty && dName != 'جهاز مجهول') {
-                                      nameController.text = dName;
-                                    }
-                                  });
+                      SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton.icon(
+                          onPressed: () async {
+                            ref.read(presenceProvider.notifier).scanWifi();
+                            final selected = await _showWifiScanPickerModal();
+                            if (selected != null) {
+                              setDialogState(() {
+                                macController.text = (selected['mac'] ?? '').toString();
+                                final dName = (selected['name'] ?? selected['ip'] ?? '').toString();
+                                if (nameController.text.isEmpty && dName.isNotEmpty) {
+                                  nameController.text = dName;
                                 }
-                              },
-                              icon: const Icon(Icons.bluetooth_searching, size: 16),
-                              label: Text('مسح BLE', style: GoogleFonts.cairo(fontSize: 11)),
-                              style: OutlinedButton.styleFrom(
-                                foregroundColor: const Color(0xFF00F2FE),
-                                side: const BorderSide(color: Color(0xFF00F2FE)),
-                                visualDensity: VisualDensity.compact,
-                              ),
-                            ),
+                              });
+                            }
+                          },
+                          icon: const Icon(Icons.wifi_find, size: 18),
+                          label: Text('فحص أجهزة الواي فاي (WiFi)', style: GoogleFonts.cairo(fontSize: 12, fontWeight: FontWeight.bold)),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: const Color(0xFF00FFCC),
+                            side: const BorderSide(color: Color(0xFF00FFCC)),
+                            padding: const EdgeInsets.symmetric(vertical: 10),
                           ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: OutlinedButton.icon(
-                              onPressed: () async {
-                                ref.read(presenceProvider.notifier).scanWifi();
-                                final selected = await _showWifiScanPickerModal();
-                                if (selected != null) {
-                                  setDialogState(() {
-                                    macController.text = (selected['mac'] ?? '').toString();
-                                    final dName = (selected['name'] ?? selected['ip'] ?? '').toString();
-                                    if (nameController.text.isEmpty && dName.isNotEmpty) {
-                                      nameController.text = dName;
-                                    }
-                                  });
-                                }
-                              },
-                              icon: const Icon(Icons.wifi_find, size: 16),
-                              label: Text('فحص WiFi', style: GoogleFonts.cairo(fontSize: 11)),
-                              style: OutlinedButton.styleFrom(
-                                foregroundColor: const Color(0xFF00FFCC),
-                                side: const BorderSide(color: Color(0xFF00FFCC)),
-                                visualDensity: VisualDensity.compact,
-                              ),
-                            ),
-                          ),
-                        ],
+                        ),
                       ),
                       const SizedBox(height: 14),
                       Text(
@@ -10411,81 +10379,6 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                     ),
                     child: Text(isEdit ? 'حفظ التعديل' : 'إضافة الجهاز', style: GoogleFonts.cairo(fontWeight: FontWeight.bold)),
-                  ),
-                ],
-              ),
-            );
-          },
-        );
-      },
-    );
-  }
-
-  Future<Map<String, dynamic>?> _showBleScanPickerModal() async {
-    return showDialog<Map<String, dynamic>>(
-      context: context,
-      builder: (dialogCtx) {
-        return Consumer(
-          builder: (context, ref, _) {
-            final pState = ref.watch(presenceProvider);
-            return Directionality(
-              textDirection: TextDirection.rtl,
-              child: AlertDialog(
-                backgroundColor: const Color(0xFF1C132E),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-                title: Row(
-                  children: [
-                    const Icon(Icons.bluetooth_searching, color: Color(0xFF00F2FE)),
-                    const SizedBox(width: 8),
-                    Text('اختر جهاز بلوتوث (BLE)', style: GoogleFonts.cairo(color: Colors.white, fontSize: 16)),
-                  ],
-                ),
-                content: SizedBox(
-                  width: double.maxFinite,
-                  child: pState.isBleScanning
-                      ? Padding(
-                          padding: const EdgeInsets.all(24.0),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const CircularProgressIndicator(color: Color(0xFF00F2FE)),
-                              const SizedBox(height: 16),
-                              Text('جاري فحص الأجهزة المحيطة (BLE)...', style: GoogleFonts.cairo(color: Colors.white70)),
-                            ],
-                          ),
-                        )
-                      : pState.bleDevices.isEmpty
-                          ? Padding(
-                              padding: const EdgeInsets.all(16.0),
-                              child: Text('لم يتم العثور على أجهزة بلوتوث قريبة.', style: GoogleFonts.cairo(color: Colors.white60)),
-                            )
-                          : ListView.separated(
-                              shrinkWrap: true,
-                              itemCount: pState.bleDevices.length,
-                              separatorBuilder: (_, __) => const Divider(color: Colors.white12),
-                              itemBuilder: (context, index) {
-                                final d = pState.bleDevices[index];
-                                final name = (d['name'] ?? 'جهاز مجهول').toString();
-                                final mac = (d['mac'] ?? '').toString();
-                                final rssi = d['rssi'] ?? -100;
-                                return ListTile(
-                                  leading: const Icon(Icons.devices_other, color: Color(0xFF00F2FE)),
-                                  title: Text(name.isEmpty ? 'جهاز مجهول' : name, style: GoogleFonts.cairo(color: Colors.white, fontWeight: FontWeight.bold)),
-                                  subtitle: Text('$mac  (إشارة: $rssi dBm)', style: const TextStyle(color: Colors.white54, fontSize: 12)),
-                                  onTap: () => Navigator.pop(dialogCtx, Map<String, dynamic>.from(d)),
-                                );
-                              },
-                            ),
-                ),
-                actions: [
-                  IconButton(
-                    icon: const Icon(Icons.refresh, color: Color(0xFF00F2FE)),
-                    tooltip: 'إعادة الفحص',
-                    onPressed: () => ref.read(presenceProvider.notifier).scanBle(),
-                  ),
-                  TextButton(
-                    onPressed: () => Navigator.pop(dialogCtx),
-                    child: Text('إغلاق', style: GoogleFonts.cairo(color: Colors.white60)),
                   ),
                 ],
               ),
@@ -10623,8 +10516,8 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
 
     // System summary state
     final stateStr = (status['state'] ?? 'away').toString();
-    final lastRssi = status['lastRssi'] ?? -100;
     final lastSeenMs = (status['lastSeenMs'] as num?)?.toInt() ?? 0;
+    final inQuietHours = status['inQuietHours'] == true;
 
     String stateTitle = 'غائب (خارج النطاق)';
     Color stateColor = Colors.grey;
@@ -10665,7 +10558,7 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
           ),
           const SizedBox(height: 6),
           Text(
-            'تشغيل صوت ترحيبي مخصص لكل شخص عند وصوله للمنزل (دعم حتى 8 هواتف/ساعات عبر BLE و Wi-Fi)',
+            'تشغيل صوت ترحيبي مخصص لكل شخص عند وصوله للمنزل (دعم حتى 8 هواتف عبر شبكة Wi-Fi)',
             style: GoogleFonts.cairo(color: const Color(0xFFADCCFF), fontSize: 12),
           ),
           const Divider(color: Colors.white12, height: 28),
@@ -10694,8 +10587,8 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        'أقوى إشارة: $lastRssi dBm  |  آخر رصد: ${(lastSeenMs / 1000).toStringAsFixed(0)} ثانية  |  الأجهزة المعرفة: ${devices.length} / 8',
-                        style: const TextStyle(color: Colors.white38, fontSize: 11),
+                        'آخر رصد: ${(lastSeenMs / 1000).toStringAsFixed(0)} ثانية  |  الأجهزة المعرفة: ${devices.length} / 8${inQuietHours ? '  |  ساعات الهدوء مفعّلة' : ''}',
+                        style: const TextStyle(color: Colors.white54, fontSize: 11),
                       ),
                     ],
                   ),
@@ -10720,57 +10613,28 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
           ),
           const SizedBox(height: 12),
 
-          // Mode Selection
-          Text('طريقة الرصد (Mode):', style: GoogleFonts.cairo(color: const Color(0xFFADCCFF), fontSize: 13, fontWeight: FontWeight.bold)),
-          const SizedBox(height: 8),
-          SegmentedButton<int>(
-            segments: const [
-              ButtonSegment(value: 0, label: Text('هجين BLE+WiFi')),
-              ButtonSegment(value: 1, label: Text('بلوتوث BLE')),
-              ButtonSegment(value: 2, label: Text('واي فاي WiFi')),
-            ],
-            selected: {_mode},
-            onSelectionChanged: (set) {
-              setState(() {
-                _mode = set.first;
-              });
-            },
-            style: ButtonStyle(
-              backgroundColor: MaterialStateProperty.resolveWith((states) {
-                if (states.contains(MaterialState.selected)) return const Color(0xFF00F2FE).withOpacity(0.25);
-                return Colors.black26;
-              }),
-              foregroundColor: MaterialStateProperty.resolveWith((states) {
-                if (states.contains(MaterialState.selected)) return const Color(0xFF00F2FE);
-                return Colors.white70;
-              }),
+          // Wi-Fi Only Mode Info Badge
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              color: const Color(0xFF00FFCC).withOpacity(0.08),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: const Color(0xFF00FFCC).withOpacity(0.3)),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.wifi, color: Color(0xFF00FFCC), size: 20),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'وضع الرصد: شبكة الواي فاي المحلية (Wi-Fi Only) — أخف وأسرع على الذاكرة والمعالج',
+                    style: GoogleFonts.cairo(color: const Color(0xFF00FFCC), fontSize: 12, fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ],
             ),
           ),
           const SizedBox(height: 16),
-
-          // Proximity RSSI Slider (for BLE / Hybrid)
-          if (_mode != 2) ...[
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text('حساسية الاقتراب (RSSI Threshold):', style: GoogleFonts.cairo(color: const Color(0xFFADCCFF), fontSize: 13, fontWeight: FontWeight.bold)),
-                Text('$_rssiThreshold dBm', style: GoogleFonts.cairo(color: const Color(0xFF00F2FE), fontWeight: FontWeight.bold)),
-              ],
-            ),
-            Slider(
-              value: _rssiThreshold.toDouble().clamp(-90.0, -40.0),
-              min: -90,
-              max: -40,
-              divisions: 50,
-              activeColor: const Color(0xFF00F2FE),
-              onChanged: (val) {
-                setState(() {
-                  _rssiThreshold = val.round();
-                });
-              },
-            ),
-            const SizedBox(height: 12),
-          ],
 
           // Volume Slider
           Row(
