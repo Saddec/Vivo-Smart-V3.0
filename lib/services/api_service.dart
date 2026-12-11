@@ -1457,10 +1457,26 @@ class ApiService {
     }
   }
 
-  // Save manual prayer times
-  Future<bool> saveManualPrayers(Map<String, String> times) async {
+  // Get manual prayer status & saved times
+  Future<Map<String, dynamic>> getManualPrayerStatus() async {
     try {
-      final dataStr = times.entries.map((e) => '${e.key}=${Uri.encodeComponent(e.value)}').join('&');
+      final response = await _dio.get('/api/prayer/manual/status');
+      final data = response.data is String ? jsonDecode(response.data) : response.data;
+      return data is Map<String, dynamic> ? data : {};
+    } catch (e) {
+      debugPrint('Error getting manual prayer status: $e');
+      return {};
+    }
+  }
+
+  // Save manual prayer times
+  Future<bool> saveManualPrayers(Map<String, String> times, {bool enabled = true}) async {
+    try {
+      final payload = <String, String>{
+        'enabled': enabled ? '1' : '0',
+        ...times,
+      };
+      final dataStr = payload.entries.map((e) => '${e.key}=${Uri.encodeComponent(e.value)}').join('&');
       final response = await _dio.post(
         '/api/prayer/manual/save',
         data: dataStr,
@@ -1478,18 +1494,60 @@ class ApiService {
     }
   }
 
+  // Save permanent prayer time offsets (minutes) and Hijri date offset (days)
+  Future<bool> savePrayerOffsets({
+    required int fajr,
+    required int dhuhr,
+    required int asr,
+    required int maghrib,
+    required int isha,
+    required int hijriOffset,
+  }) async {
+    try {
+      final response = await _dio.post(
+        '/api/prayer/offsets',
+        data: 'fajr=$fajr&dhuhr=$dhuhr&asr=$asr&maghrib=$maghrib&isha=$isha&hijriOffset=$hijriOffset',
+        options: Options(
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          },
+        ),
+      );
+      final data = response.data is String ? jsonDecode(response.data) : response.data;
+      return data is Map && (data['ok'] == true || data['status'] == 'ok');
+    } catch (e) {
+      debugPrint('Error saving prayer offsets: $e');
+      return false;
+    }
+  }
+
   // Save prayer source and calendar config
-  Future<bool> savePrayerConfig(String source, {int hijriOffset = 0, String calcMethod = ''}) async {
+  Future<bool> savePrayerConfig(
+    String source, {
+    int? methodIndex,
+    String calcMethod = '',
+    String? country,
+    String? city,
+    bool? egyptDst,
+  }) async {
     try {
       final isCalendar = source == 'calendar' || source == 'روزمانة';
       final isManual = source == 'manual' || source == 'يدوي';
-      
+
       bool success = true;
       if (isManual) {
+        final existingManual = await getManualPrayerStatus();
+        final formParts = <String>[
+          'enabled=1',
+          'fajr=${Uri.encodeComponent((existingManual['fajr'] ?? '04:30').toString())}',
+          'dhuhr=${Uri.encodeComponent((existingManual['dhuhr'] ?? '12:00').toString())}',
+          'asr=${Uri.encodeComponent((existingManual['asr'] ?? '15:30').toString())}',
+          'maghrib=${Uri.encodeComponent((existingManual['maghrib'] ?? '18:00').toString())}',
+          'isha=${Uri.encodeComponent((existingManual['isha'] ?? '19:30').toString())}',
+        ];
         final r1 = await _dio.post(
           '/api/prayer/manual/save',
-          queryParameters: {'enabled': 1},
-          data: 'enabled=1',
+          data: formParts.join('&'),
           options: Options(headers: {'Content-Type': 'application/x-www-form-urlencoded'}),
         );
         await _dio.post(
@@ -1504,7 +1562,7 @@ class ApiService {
           data: 'enabled=0',
           options: Options(headers: {'Content-Type': 'application/x-www-form-urlencoded'}),
         );
-        success = (r1.data['ok'] == true || r1.data is String && r1.data.contains('"ok":true'));
+        success = (r1.data is Map && r1.data['ok'] == true) || (r1.data is String && r1.data.contains('"ok":true'));
       } else if (isCalendar) {
         await _dio.post(
           '/api/prayer/manual/save',
@@ -1524,12 +1582,7 @@ class ApiService {
           data: 'enabled=1',
           options: Options(headers: {'Content-Type': 'application/x-www-form-urlencoded'}),
         );
-        await _dio.post(
-          '/api/prayer/offsets',
-          data: 'fajr=0&dhuhr=0&asr=0&maghrib=0&isha=0&hijriOffset=$hijriOffset',
-          options: Options(headers: {'Content-Type': 'application/x-www-form-urlencoded'}),
-        );
-        success = (r2.data['ok'] == true || r2.data is String && r2.data.contains('"ok":true'));
+        success = (r2.data is Map && r2.data['ok'] == true) || (r2.data is String && r2.data.contains('"ok":true'));
       } else {
         await _dio.post(
           '/api/prayer/manual/save',
@@ -1549,13 +1602,30 @@ class ApiService {
           data: 'enabled=0',
           options: Options(headers: {'Content-Type': 'application/x-www-form-urlencoded'}),
         );
-        
-        if (calcMethod.isNotEmpty) {
-          int methodIdx = 1;
-          if (calcMethod == 'Egypt') methodIdx = 0;
-          if (calcMethod == 'UmmAlQura') methodIdx = 2;
-          await _dio.get('/api/prayer/times', queryParameters: {'method': methodIdx});
+
+        int? resolvedMethod = methodIndex;
+        if (resolvedMethod == null && calcMethod.isNotEmpty) {
+          if (calcMethod == 'Egypt' || calcMethod == '0') {
+            resolvedMethod = 0;
+          } else if (calcMethod == 'MWL' || calcMethod == '1') {
+            resolvedMethod = 1;
+          } else if (calcMethod == 'UmmAlQura' || calcMethod == '2') {
+            resolvedMethod = 2;
+          }
         }
+
+        final qParams = <String, dynamic>{};
+        if (country != null && country.isNotEmpty && city != null && city.isNotEmpty) {
+          qParams['country'] = country;
+          qParams['city'] = city;
+        }
+        if (resolvedMethod != null) {
+          qParams['method'] = resolvedMethod;
+        }
+        if (egyptDst != null) {
+          qParams['egyptDst'] = egyptDst ? 1 : 0;
+        }
+        await _dio.get('/api/prayer/times', queryParameters: qParams.isNotEmpty ? qParams : null);
         success = true;
       }
       return success;
@@ -1756,12 +1826,23 @@ class ApiService {
     }
   }
 
-  // Save location (country/city) to device
-  Future<bool> saveLocation(String country, String city) async {
+  // Save location (country/city) and optional calculation method/DST to device
+  Future<bool> saveLocation(
+    String country,
+    String city, {
+    int? method,
+    bool? egyptDst,
+  }) async {
     try {
+      final params = <String, dynamic>{
+        'country': country,
+        'city': city,
+      };
+      if (method != null) params['method'] = method;
+      if (egyptDst != null) params['egyptDst'] = egyptDst ? 1 : 0;
       final response = await _dio.get(
         '/api/prayer/times',
-        queryParameters: {'country': country, 'city': city},
+        queryParameters: params,
       );
       final data = response.data is String ? jsonDecode(response.data) : response.data;
       return data != null && (data['ok'] == true || data['valid'] == true);

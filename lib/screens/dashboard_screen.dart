@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../providers/app_state.dart';
 import '../services/notification_service.dart';
 
@@ -106,9 +107,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
   // Prayer times source and manual adjustment state variables
   bool _prayerConfigInitialized = false;
+  bool _prayerSourceDirty = false;
   String? _selectedPrayerSource;
-  int _hijriOffset = 0;
-  String _calcMethod = 'UmmAlQura';
+  int _calcMethod = 0; // 0: Egypt, 1: MWL, 2: UmmAlQura (matches ESP32)
+  bool _egyptDst = true;
+  final GlobalKey<_PrayerOffsetsCardState> _prayerOffsetsCardKey = GlobalKey<_PrayerOffsetsCardState>();
   final Map<String, TextEditingController> _manualPrayerControllers = {
     'fajr': TextEditingController(text: '05:00'),
     'dhuhr': TextEditingController(text: '12:00'),
@@ -176,13 +179,36 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
   String _translatePrayerSource(String source) {
     final src = source.toLowerCase().trim();
-    if (src == 'internet' || src == 'انترنت') {
-      return 'انترنت';
-    } else if (src == 'manual' || src == 'يدوي') {
+    if (src.isEmpty || src == 'غير معروف' || src == 'unknown') {
+      return 'غير معروف';
+    }
+    if (src.contains('يدوي') || src.contains('manual')) {
       return 'يدوي';
-    } else {
+    }
+    if (src.contains('روزمانة') || src.contains('روزنامة') || src.contains('calendar') || src.contains('csv')) {
       return 'روزمانة';
     }
+    if (src.contains('انترنت') || src.contains('إنترنت') || src.contains('internet')) {
+      return 'انترنت';
+    }
+    if (src.contains('محلي') || src.contains('local')) {
+      return 'محلي';
+    }
+    return source.trim();
+  }
+
+  String? _sourceToDropdownValue(String source) {
+    final translated = _translatePrayerSource(source);
+    if (translated == 'يدوي') return 'يدوي';
+    if (translated == 'روزمانة') return 'روزمانة';
+    if (translated == 'انترنت' || translated == 'محلي') return 'انترنت';
+    return null;
+  }
+
+  int _defaultMethodForCountry(String? country) {
+    if (country == 'Egypt' || country == 'مصر') return 0;
+    if (country == 'Saudi Arabia' || country == 'السعودية') return 2;
+    return 1;
   }
   String _getDayName(String dateStr) {
     if (dateStr.isEmpty) return '';
@@ -231,28 +257,93 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _initLocationData();
       NotificationService.instance.requestPermissions();
+      // Warm up providers so scheduled notifications & GPIO names stay synced immediately
+      ref.read(adhanConfigProvider);
+      ref.read(alertsProvider);
+      ref.read(gpioProvider);
+      ref.read(maghribAlertsProvider);
     });
   }
 
   Future<void> _initLocationData() async {
-    setState(() {
-      _loadingLocation = true;
-    });
+    if (mounted) {
+      setState(() {
+        _loadingLocation = true;
+      });
+    }
     try {
       final api = ref.read(apiServiceProvider);
-      final config = await api.getPrayerConfig();
-      final savedCountry = config['country'] ?? 'Saudi Arabia';
-      final savedCity = config['city'] ?? 'Makkah';
+      final results = await Future.wait([
+        api.getPrayerConfig(),
+        api.getManualPrayerStatus(),
+        api.getCsvStatus(DateTime.now().year),
+        api.getCountries(),
+      ]);
 
-      final countriesList = await api.getCountries();
+      final config = results[0] as Map<String, dynamic>;
+      final manualStatus = results[1] as Map<String, dynamic>;
+      final csvStatus = results[2] as Map<String, dynamic>;
+      final countriesList = results[3] as List<String>;
+
+      final savedCountry = (config['country'] ?? 'Egypt').toString();
+      final savedCity = (config['city'] ?? 'Cairo').toString();
       final citiesList = await api.getCities(savedCountry);
 
-      setState(() {
-        _countries = countriesList;
-        _cities = citiesList;
-        _selectedCountry = countriesList.contains(savedCountry) ? savedCountry : (countriesList.isNotEmpty ? countriesList.first : savedCountry);
-        _selectedCity = citiesList.contains(savedCity) ? savedCity : (citiesList.isNotEmpty ? citiesList.first : savedCity);
-      });
+      // Parse exact ESP calculation method (0: Egypt, 1: MWL, 2: UmmAlQura)
+      int parsedMethod = _defaultMethodForCountry(savedCountry);
+      if (config['method'] != null) {
+        final rawMethod = int.tryParse(config['method'].toString());
+        if (rawMethod != null && rawMethod >= 0 && rawMethod <= 2) {
+          parsedMethod = rawMethod;
+        }
+      }
+
+      final parsedEgyptDst = config['egyptDst'] == null
+          ? true
+          : (config['egyptDst'] == true || config['egyptDst'] == 1 || config['egyptDst'] == '1');
+
+      // Determine authoritative active prayer source from ESP config
+      final manualEnabled = manualStatus['enabled'] == true ||
+          manualStatus['enabled'] == 1 ||
+          config['manualEnabled'] == true;
+      final calendarOnly = csvStatus['calendarOnly'] == true ||
+          csvStatus['calendarOnly'] == 1 ||
+          config['calendarOnly'] == true;
+
+      String resolvedSource;
+      if (manualEnabled) {
+        resolvedSource = 'يدوي';
+      } else if (calendarOnly) {
+        resolvedSource = 'روزمانة';
+      } else {
+        resolvedSource = 'انترنت';
+      }
+
+      // Populate manual prayer controllers from ESP saved manual values
+      for (final key in ['fajr', 'dhuhr', 'asr', 'maghrib', 'isha']) {
+        final val = manualStatus[key]?.toString() ?? '';
+        if (val.contains(':')) {
+          _manualPrayerControllers[key]?.text = val;
+        }
+      }
+
+      if (mounted) {
+        setState(() {
+          _countries = countriesList;
+          _cities = citiesList;
+          _selectedCountry = countriesList.contains(savedCountry)
+              ? savedCountry
+              : (countriesList.isNotEmpty ? countriesList.first : savedCountry);
+          _selectedCity = citiesList.contains(savedCity)
+              ? savedCity
+              : (citiesList.isNotEmpty ? citiesList.first : savedCity);
+          _calcMethod = parsedMethod;
+          _egyptDst = parsedEgyptDst;
+          _selectedPrayerSource = resolvedSource;
+          _prayerConfigInitialized = true;
+          _prayerSourceDirty = false;
+        });
+      }
     } catch (e) {
       debugPrint('Error initializing location data: $e');
     } finally {
@@ -270,17 +361,20 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       _selectedCountry = newCountry;
       _cities = [];
       _selectedCity = null;
+      _calcMethod = _defaultMethodForCountry(newCountry);
       _loadingLocation = true;
     });
     try {
       final api = ref.read(apiServiceProvider);
       final citiesList = await api.getCities(newCountry);
-      setState(() {
-        _cities = citiesList;
-        if (citiesList.isNotEmpty) {
-          _selectedCity = citiesList.first;
-        }
-      });
+      if (mounted) {
+        setState(() {
+          _cities = citiesList;
+          if (citiesList.isNotEmpty) {
+            _selectedCity = citiesList.first;
+          }
+        });
+      }
     } catch (e) {
       debugPrint('Error updating cities: $e');
     } finally {
@@ -1003,6 +1097,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
   Future<void> _handleRefreshAll(BuildContext context) async {
     try {
       await ref.read(statusPollingProvider.notifier).pollStatus();
+      _initLocationData();
+      _prayerOffsetsCardKey.currentState?.loadOffsets();
       ref.invalidate(filesProvider);
       ref.invalidate(alertsProvider);
       ref.invalidate(adhanConfigProvider);
@@ -2222,15 +2318,19 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
   // Prayer Tab Widget
   Widget _buildPrayerTab(DeviceStatusModel status) {
-    if (!_prayerConfigInitialized) {
-      _selectedPrayerSource = _translatePrayerSource(status.prayerSource);
+    if (!_prayerSourceDirty && _selectedPrayerSource == null) {
+      final mapped = _sourceToDropdownValue(status.prayerSource);
+      if (mapped != null) {
+        _selectedPrayerSource = mapped;
+      }
+    }
+    if (!_prayerConfigInitialized && status.prayerTimes.isNotEmpty) {
       final prayers = status.prayerTimes;
       if (prayers.containsKey('الفجر')) _manualPrayerControllers['fajr']!.text = prayers['الفجر']!;
       if (prayers.containsKey('الظهر')) _manualPrayerControllers['dhuhr']!.text = prayers['الظهر']!;
       if (prayers.containsKey('العصر')) _manualPrayerControllers['asr']!.text = prayers['العصر']!;
       if (prayers.containsKey('المغرب')) _manualPrayerControllers['maghrib']!.text = prayers['المغرب']!;
       if (prayers.containsKey('العشاء')) _manualPrayerControllers['isha']!.text = prayers['العشاء']!;
-      _prayerConfigInitialized = true;
     }
 
     final prayers = status.prayerTimes;
@@ -2515,6 +2615,72 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                       ],
                     ),
                     const SizedBox(height: 12),
+                    Text(
+                      'طريقة الحساب المعتمدة:',
+                      style: GoogleFonts.cairo(color: const Color(0xFFADCCFF), fontSize: 12, fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 6),
+                    DropdownButtonFormField<int>(
+                      isExpanded: true,
+                      dropdownColor: const Color(0xFF1C132E),
+                      value: (_calcMethod >= 0 && _calcMethod <= 2) ? _calcMethod : 0,
+                      style: const TextStyle(color: Colors.white, fontSize: 13),
+                      decoration: InputDecoration(
+                        filled: true,
+                        fillColor: Colors.black26,
+                        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+                      ),
+                      items: const [
+                        DropdownMenuItem(value: 0, child: Text('الهيئة المصرية العامة للمساحة', overflow: TextOverflow.ellipsis)),
+                        DropdownMenuItem(value: 1, child: Text('رابطة العالم الإسلامي', overflow: TextOverflow.ellipsis)),
+                        DropdownMenuItem(value: 2, child: Text('أم القرى (مكة المكرمة)', overflow: TextOverflow.ellipsis)),
+                      ],
+                      onChanged: (val) {
+                        final nextVal = val ?? 0;
+                        setPrayerState(() {
+                          _calcMethod = nextVal;
+                        });
+                        setState(() {
+                          _calcMethod = nextVal;
+                        });
+                      },
+                    ),
+                    if (_selectedCountry == 'Egypt' || _selectedCountry == 'مصر') ...[
+                      const SizedBox(height: 10),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: Colors.black26,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Expanded(
+                              child: Text(
+                                'التوقيت الصيفي التلقائي في مصر',
+                                style: GoogleFonts.cairo(color: const Color(0xFFADCCFF), fontSize: 12),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            Switch(
+                              value: _egyptDst,
+                              activeColor: const Color(0xFF00F2FE),
+                              onChanged: (val) {
+                                setPrayerState(() {
+                                  _egyptDst = val;
+                                });
+                                setState(() {
+                                  _egyptDst = val;
+                                });
+                              },
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 12),
                     SizedBox(
                       width: double.infinity,
                       child: ElevatedButton.icon(
@@ -2522,22 +2688,28 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                           setPrayerState(() {
                             _loadingLocation = true;
                           });
-                          final success = await ref.read(apiServiceProvider).saveLocation(_selectedCountry!, _selectedCity!);
+                          final success = await ref.read(apiServiceProvider).saveLocation(
+                            _selectedCountry!,
+                            _selectedCity!,
+                            method: _calcMethod,
+                            egyptDst: _egyptDst,
+                          );
                           setPrayerState(() {
                             _loadingLocation = false;
                           });
                           if (context.mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(
                               SnackBar(
-                                content: Text(success ? 'تم حفظ الموقع الجغرافي بنجاح' : 'فشل حفظ الموقع الجغرافي'),
+                                content: Text(success ? 'تم حفظ الموقع وطريقة الحساب بنجاح' : 'فشل حفظ الموقع وطريقة الحساب'),
                                 backgroundColor: success ? Colors.green : Colors.redAccent,
                               ),
                             );
                           }
-                          ref.read(statusPollingProvider.notifier).pollStatus();
+                          await ref.read(statusPollingProvider.notifier).pollStatus();
+                          await _initLocationData();
                         },
                         icon: const Icon(Icons.location_on, size: 16),
-                        label: Text('حفظ الموقع والبلد', style: GoogleFonts.cairo(fontWeight: FontWeight.bold, fontSize: 12)),
+                        label: Text('حفظ الموقع وطريقة الحساب', style: GoogleFonts.cairo(fontWeight: FontWeight.bold, fontSize: 12)),
                         style: ElevatedButton.styleFrom(
                           backgroundColor: const Color(0xFF00F2FE).withOpacity(0.15),
                           foregroundColor: const Color(0xFF00F2FE),
@@ -2558,7 +2730,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                       isExpanded: true,
                       dropdownColor: const Color(0xFF1C132E),
                       style: const TextStyle(color: Colors.white, fontSize: 13),
-                      value: _selectedPrayerSource,
+                      value: (_selectedPrayerSource == 'روزمانة' || _selectedPrayerSource == 'انترنت' || _selectedPrayerSource == 'يدوي')
+                          ? _selectedPrayerSource
+                          : null,
+                      hint: Text('جاري القراءة من الجهاز...', style: GoogleFonts.cairo(color: Colors.white38, fontSize: 12)),
                       decoration: InputDecoration(
                         filled: true,
                         fillColor: Colors.black26,
@@ -2566,16 +2741,18 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                         border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
                       ),
                       items: const [
-                        DropdownMenuItem(value: 'روزمانة', child: Text('روزمانة (تقويم محلي)', overflow: TextOverflow.ellipsis)),
-                        DropdownMenuItem(value: 'انترنت', child: Text('انترنت (جلب تلقائي)', overflow: TextOverflow.ellipsis)),
+                        DropdownMenuItem(value: 'انترنت', child: Text('انترنت (جلب تلقائي / حساب محلي)', overflow: TextOverflow.ellipsis)),
+                        DropdownMenuItem(value: 'روزمانة', child: Text('روزمانة (تقويم محلي CSV)', overflow: TextOverflow.ellipsis)),
                         DropdownMenuItem(value: 'يدوي', child: Text('توقيت يدوي', overflow: TextOverflow.ellipsis)),
                       ],
                       onChanged: (val) {
                         setPrayerState(() {
-                          _selectedPrayerSource = val ?? 'روزمانة';
+                          _selectedPrayerSource = val ?? 'انترنت';
+                          _prayerSourceDirty = true;
                         });
                         setState(() {
-                          _selectedPrayerSource = val ?? 'روزمانة';
+                          _selectedPrayerSource = val ?? 'انترنت';
+                          _prayerSourceDirty = true;
                         });
                       },
                     ),
@@ -2624,19 +2801,21 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                           _manualPrayerControllers.forEach((k, ctrl) {
                             times[k] = ctrl.text.trim();
                           });
-                          final success = await ref.read(apiServiceProvider).saveManualPrayers(times);
+                          final success = await ref.read(apiServiceProvider).saveManualPrayers(times, enabled: true);
                           if (context.mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(
                               SnackBar(
-                                content: Text(success ? 'تم حفظ المواقيت اليدوية بنجاح' : 'فشل حفظ المواقيت اليدوية'),
+                                content: Text(success ? 'تم حفظ وتفعيل المواقيت اليدوية بنجاح' : 'فشل حفظ المواقيت اليدوية'),
                                 backgroundColor: success ? Colors.green : Colors.redAccent,
                               ),
                             );
                           }
-                          ref.read(statusPollingProvider.notifier).pollStatus();
+                          _prayerSourceDirty = false;
+                          await ref.read(statusPollingProvider.notifier).pollStatus();
+                          await _initLocationData();
                         },
                         icon: const Icon(Icons.save, size: 16),
-                        label: Text('حفظ المواقيت اليدوية', style: GoogleFonts.cairo(fontWeight: FontWeight.bold, fontSize: 12)),
+                        label: Text('حفظ وتفعيل المواقيت اليدوية', style: GoogleFonts.cairo(fontWeight: FontWeight.bold, fontSize: 12)),
                         style: ElevatedButton.styleFrom(
                           backgroundColor: const Color(0xFF00F2FE),
                           foregroundColor: Colors.white,
@@ -2646,68 +2825,35 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                       ),
                     ] else if (_selectedPrayerSource == 'روزمانة') ...[
                       Text(
-                        'إعدادات حساب الروزمانة:',
+                        'تفعيل الاعتماد على ملفات الروزمانة المخزنة على بطاقة SD:',
                         style: GoogleFonts.cairo(color: const Color(0xFF00F2FE), fontSize: 12, fontWeight: FontWeight.bold),
-                      ),
-                      const SizedBox(height: 10),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Expanded(
-                            child: Text(
-                              'تعديل التقويم الهجري (يوم):',
-                              style: GoogleFonts.cairo(color: const Color(0xFFADCCFF), fontSize: 12),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          DropdownButton<int>(
-                            dropdownColor: const Color(0xFF1C132E),
-                            value: _hijriOffset.clamp(-5, 5),
-                            style: const TextStyle(color: Colors.white, fontSize: 13),
-                            items: const [
-                              DropdownMenuItem(value: -5, child: Text('-5 أيام')),
-                              DropdownMenuItem(value: -4, child: Text('-4 أيام')),
-                              DropdownMenuItem(value: -3, child: Text('-3 أيام')),
-                              DropdownMenuItem(value: -2, child: Text('-2 يوم')),
-                              DropdownMenuItem(value: -1, child: Text('-1 يوم')),
-                              DropdownMenuItem(value: 0, child: Text('0 (تلقائي)')),
-                              DropdownMenuItem(value: 1, child: Text('+1 يوم')),
-                              DropdownMenuItem(value: 2, child: Text('+2 يوم')),
-                              DropdownMenuItem(value: 3, child: Text('+3 أيام')),
-                              DropdownMenuItem(value: 4, child: Text('+4 أيام')),
-                              DropdownMenuItem(value: 5, child: Text('+5 أيام')),
-                            ],
-                            onChanged: (val) {
-                              setPrayerState(() {
-                                _hijriOffset = val ?? 0;
-                              });
-                              setState(() {
-                                _hijriOffset = val ?? 0;
-                              });
-                            },
-                          ),
-                        ],
                       ),
                       const SizedBox(height: 12),
                       ElevatedButton.icon(
                         onPressed: () async {
                           if (_selectedCountry != null && _selectedCity != null) {
-                            await ref.read(apiServiceProvider).saveLocation(_selectedCountry!, _selectedCity!);
+                            await ref.read(apiServiceProvider).saveLocation(
+                              _selectedCountry!,
+                              _selectedCity!,
+                              method: _calcMethod,
+                              egyptDst: _egyptDst,
+                            );
                           }
-                          final success = await ref.read(apiServiceProvider).savePrayerConfig('calendar', hijriOffset: _hijriOffset);
+                          final success = await ref.read(apiServiceProvider).savePrayerConfig('calendar');
                           if (context.mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(
                               SnackBar(
-                                content: Text(success ? 'تم حفظ إعدادات الروزمانة بنجاح' : 'فشل حفظ الإعدادات'),
+                                content: Text(success ? 'تم تفعيل مصدر الروزمانة بنجاح' : 'فشل تفعيل مصدر الروزمانة'),
                                 backgroundColor: success ? Colors.green : Colors.redAccent,
                               ),
                             );
                           }
-                          ref.read(statusPollingProvider.notifier).pollStatus();
+                          _prayerSourceDirty = false;
+                          await ref.read(statusPollingProvider.notifier).pollStatus();
+                          await _initLocationData();
                         },
                         icon: const Icon(Icons.save, size: 16),
-                        label: Text('حفظ إعدادات الروزمانة', style: GoogleFonts.cairo(fontWeight: FontWeight.bold, fontSize: 12)),
+                        label: Text('تطبيق مصدر الروزمانة', style: GoogleFonts.cairo(fontWeight: FontWeight.bold, fontSize: 12)),
                         style: ElevatedButton.styleFrom(
                           backgroundColor: const Color(0xFF8E44AD),
                           foregroundColor: Colors.white,
@@ -2717,61 +2863,33 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                       ),
                     ] else ...[
                       Text(
-                        'إعدادات الحساب الرياضي (إنترنت):',
+                        'تفعيل الجلب التلقائي من الإنترنت (مع الحساب الرياضي الاحتياطي):',
                         style: GoogleFonts.cairo(color: Colors.greenAccent, fontSize: 12, fontWeight: FontWeight.bold),
-                      ),
-                      const SizedBox(height: 10),
-                      Text(
-                        'طريقة الحساب المعتمدة:',
-                        style: GoogleFonts.cairo(color: const Color(0xFFADCCFF), fontSize: 12),
-                      ),
-                      const SizedBox(height: 6),
-                      DropdownButtonFormField<String>(
-                        isExpanded: true,
-                        dropdownColor: const Color(0xFF1C132E),
-                        value: _calcMethod,
-                        style: const TextStyle(color: Colors.white, fontSize: 13),
-                        decoration: InputDecoration(
-                          filled: true,
-                          fillColor: Colors.black26,
-                          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
-                        ),
-                        items: const [
-                          DropdownMenuItem(value: 'UmmAlQura', child: Text('أم القرى (مكة المكرمة)', overflow: TextOverflow.ellipsis)),
-                          DropdownMenuItem(value: 'MWL', child: Text('رابطة العالم الإسلامي', overflow: TextOverflow.ellipsis)),
-                          DropdownMenuItem(value: 'ISNA', child: Text('الجمعية الإسلامية لأمريكا الشمالية', overflow: TextOverflow.ellipsis)),
-                          DropdownMenuItem(value: 'Egypt', child: Text('الهيئة المصرية العامة للمساحة', overflow: TextOverflow.ellipsis)),
-                          DropdownMenuItem(value: 'Karachi', child: Text('جامعة العلوم الإسلامية بكراتشي', overflow: TextOverflow.ellipsis)),
-                        ],
-                        onChanged: (val) {
-                          setPrayerState(() {
-                            _calcMethod = val ?? 'UmmAlQura';
-                          });
-                          setState(() {
-                            _calcMethod = val ?? 'UmmAlQura';
-                          });
-                        },
                       ),
                       const SizedBox(height: 12),
                       ElevatedButton.icon(
                         onPressed: () async {
-                          if (_selectedCountry != null && _selectedCity != null) {
-                            await ref.read(apiServiceProvider).saveLocation(_selectedCountry!, _selectedCity!);
-                          }
-                          final success = await ref.read(apiServiceProvider).savePrayerConfig('internet', calcMethod: _calcMethod);
+                          final success = await ref.read(apiServiceProvider).savePrayerConfig(
+                            'internet',
+                            methodIndex: _calcMethod,
+                            country: _selectedCountry,
+                            city: _selectedCity,
+                            egyptDst: _egyptDst,
+                          );
                           if (context.mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(
                               SnackBar(
-                                content: Text(success ? 'تم تعيين مصدر المواقيت كـ انترنت' : 'فشل تعيين المصدر'),
+                                content: Text(success ? 'تم تطبيق مصدر الإنترنت وطريقة الحساب بنجاح' : 'فشل تطبيق المصدر'),
                                 backgroundColor: success ? Colors.green : Colors.redAccent,
                               ),
                             );
                           }
-                          ref.read(statusPollingProvider.notifier).pollStatus();
+                          _prayerSourceDirty = false;
+                          await ref.read(statusPollingProvider.notifier).pollStatus();
+                          await _initLocationData();
                         },
                         icon: const Icon(Icons.sync_outlined, size: 16),
-                        label: Text('تطبيق مصدر انترنت', style: GoogleFonts.cairo(fontWeight: FontWeight.bold, fontSize: 12)),
+                        label: Text('تطبيق مصدر انترنت وطريقة الحساب', style: GoogleFonts.cairo(fontWeight: FontWeight.bold, fontSize: 12)),
                         style: ElevatedButton.styleFrom(
                           backgroundColor: Colors.greenAccent.withOpacity(0.2),
                           foregroundColor: Colors.greenAccent,
@@ -2784,6 +2902,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                 ),
               ),
             ),
+            const SizedBox(height: 20),
+            _PrayerOffsetsCard(key: _prayerOffsetsCardKey),
             const SizedBox(height: 20),
             const _DailyOffsetCard(),
         ],
@@ -2851,45 +2971,64 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
           );
         }
 
-        // Filter files by current folder directory structure
-        // Files look like: "audio/fajr.mp3" or "csv/2026.csv" or flat "adhan.mp3"
-        final List<Map<String, dynamic>> items = [];
-        final Set<String> discoveredDirs = {};
+        // Filter files by current folder directory structure (deduplicated: folders first, then files)
+        final Map<String, Map<String, dynamic>> dirItemsMap = {};
+        final Map<String, Map<String, dynamic>> fileItemsMap = {};
+
+        // Normalize current folder representation (strip leading slash)
+        final folderPrefix = _currentFolder == '/' ? '' : _currentFolder.substring(1);
 
         for (var f in filesList) {
-          final String name = f['name'] ?? '';
-          final int size = f['size'] ?? 0;
-          final bool isDir = f['isDirectory'] ?? false;
+          String rawName = (f['name'] ?? '').toString().trim();
+          while (rawName.startsWith('/')) {
+            rawName = rawName.substring(1);
+          }
+          while (rawName.endsWith('/')) {
+            rawName = rawName.substring(0, rawName.length - 1);
+          }
+          if (rawName.isEmpty) continue;
 
-          // Normalize current folder representation
-          final folderPrefix = _currentFolder == '/' ? '' : _currentFolder.substring(1); // strip leading slash
+          final int size = (f['size'] as num?)?.toInt() ?? 0;
+          final bool isDir = f['isDirectory'] == true;
 
           if (folderPrefix.isEmpty) {
             // Root items
-            if (name.contains('/')) {
-              final firstPart = name.split('/').first;
-              discoveredDirs.add(firstPart);
+            if (rawName.contains('/')) {
+              final firstPart = rawName.split('/').first.trim();
+              if (firstPart.isNotEmpty) {
+                dirItemsMap.putIfAbsent(firstPart, () => {'name': firstPart, 'size': 0, 'isDir': true});
+              }
+            } else if (isDir) {
+              dirItemsMap.putIfAbsent(rawName, () => {'name': rawName, 'size': 0, 'isDir': true});
             } else {
-              items.add({'name': name, 'size': size, 'isDir': isDir});
+              fileItemsMap.putIfAbsent(rawName, () => {'name': rawName, 'size': size, 'isDir': false});
             }
           } else {
             // Inside subfolder
-            if (name.startsWith(folderPrefix) && name != folderPrefix) {
-              final subPath = name.substring(folderPrefix.length);
+            if (rawName.startsWith(folderPrefix) && rawName != folderPrefix) {
+              final subPath = rawName.substring(folderPrefix.length);
+              if (subPath.isEmpty) continue;
               if (subPath.contains('/')) {
-                final dirName = subPath.split('/').first;
-                discoveredDirs.add(dirName);
+                final dirName = subPath.split('/').first.trim();
+                if (dirName.isNotEmpty) {
+                  dirItemsMap.putIfAbsent(dirName, () => {'name': dirName, 'size': 0, 'isDir': true});
+                }
+              } else if (isDir) {
+                dirItemsMap.putIfAbsent(subPath, () => {'name': subPath, 'size': 0, 'isDir': true});
               } else {
-                items.add({'name': subPath, 'size': size, 'isDir': isDir});
+                fileItemsMap.putIfAbsent(subPath, () => {'name': subPath, 'size': size, 'isDir': false});
               }
             }
           }
         }
 
-        // Add discovered subdirs as folders
-        for (var dir in discoveredDirs) {
-          items.insert(0, {'name': dir, 'size': 0, 'isDir': true});
-        }
+        final sortedDirs = dirItemsMap.values.toList()
+          ..sort((a, b) => a['name'].toString().toLowerCase().compareTo(b['name'].toString().toLowerCase()));
+        final sortedFiles = fileItemsMap.values
+            .where((f) => !dirItemsMap.containsKey(f['name']))
+            .toList()
+          ..sort((a, b) => a['name'].toString().toLowerCase().compareTo(b['name'].toString().toLowerCase()));
+        final List<Map<String, dynamic>> items = [...sortedDirs, ...sortedFiles];
 
         return Column(
           children: [
@@ -7299,6 +7438,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
           const _PasswordCard(),
           const SizedBox(height: 20),
           const _SystemSettingsCard(),
+          const SizedBox(height: 20),
+          const _NotificationSettingsCard(),
         ];
       case 3:
       default:
@@ -10104,7 +10245,7 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
   bool _enabled = false;
   int _volume = 20;
   final TextEditingController _cooldownController = TextEditingController(text: '30');
-  final TextEditingController _vacateController = TextEditingController(text: '3');
+  final TextEditingController _vacateController = TextEditingController(text: '10');
   bool _quietEnabled = false;
   TimeOfDay _quietStart = const TimeOfDay(hour: 23, minute: 0);
   TimeOfDay _quietEnd = const TimeOfDay(hour: 7, minute: 0);
@@ -10142,7 +10283,7 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
     _enabled = config['enabled'] == true || config['enabled'] == 1 || config['enabled'] == 'true';
     _volume = (config['volume'] as num?)?.toInt() ?? 20;
     _cooldownController.text = ((config['cooldownMinutes'] as num?)?.toInt() ?? 30).toString();
-    _vacateController.text = ((config['vacateMinutes'] as num?)?.toInt() ?? 3).toString();
+    _vacateController.text = ((config['vacateMinutes'] as num?)?.toInt() ?? 10).toString();
     _quietEnabled = config['quietEn'] == true || config['quietEn'] == 1;
     final qsh = (config['qStartH'] as num?)?.toInt() ?? 23;
     final qsm = (config['qStartM'] as num?)?.toInt() ?? 0;
@@ -10160,7 +10301,7 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
       'rssiThresh': -70,
       'volume': _volume,
       'cooldownMinutes': int.tryParse(_cooldownController.text.trim()) ?? 30,
-      'vacateMinutes': int.tryParse(_vacateController.text.trim()) ?? 3,
+      'vacateMinutes': int.tryParse(_vacateController.text.trim()) ?? 10,
       'quietEn': _quietEnabled ? 1 : 0,
       'qStartH': _quietStart.hour,
       'qStartM': _quietStart.minute,
@@ -10690,7 +10831,7 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
                   decoration: InputDecoration(
                     labelText: 'مهلة المغادرة (دقيقة)',
                     labelStyle: GoogleFonts.cairo(color: Colors.white60, fontSize: 12),
-                    helperText: 'قبل احتساب الشخص غائباً',
+                    helperText: 'يُنصح بـ 10-15 د لمنع سكون الواي فاي',
                     helperStyle: GoogleFonts.cairo(color: Colors.white30, fontSize: 10),
                     filled: true,
                     fillColor: Colors.white.withOpacity(0.04),
@@ -13711,6 +13852,380 @@ class _CsvCalendarManagerCardState extends ConsumerState<_CsvCalendarManagerCard
   }
 }
 
+class _PrayerOffsetsCard extends ConsumerStatefulWidget {
+  const _PrayerOffsetsCard({super.key});
+
+  @override
+  ConsumerState<_PrayerOffsetsCard> createState() => _PrayerOffsetsCardState();
+}
+
+class _PrayerOffsetsCardState extends ConsumerState<_PrayerOffsetsCard> {
+  final _fajrController = TextEditingController(text: '0');
+  final _dhuhrController = TextEditingController(text: '0');
+  final _asrController = TextEditingController(text: '0');
+  final _maghribController = TextEditingController(text: '0');
+  final _ishaController = TextEditingController(text: '0');
+  int _hijriOffset = 0;
+
+  bool _isLoading = false;
+  bool _isSaving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    loadOffsets();
+  }
+
+  @override
+  void dispose() {
+    _fajrController.dispose();
+    _dhuhrController.dispose();
+    _asrController.dispose();
+    _maghribController.dispose();
+    _ishaController.dispose();
+    super.dispose();
+  }
+
+  String _cachePrefix() {
+    final ip = ref.read(apiServiceProvider).ipAddress ?? 'default';
+    return 'prayer_offsets_${ip}_';
+  }
+
+  Future<void> loadOffsets() async {
+    if (mounted) {
+      setState(() => _isLoading = true);
+    }
+    try {
+      final cfg = await ref.read(apiServiceProvider).getPrayerConfig();
+      final prefs = await SharedPreferences.getInstance();
+      final prefix = _cachePrefix();
+
+      int readVal(String cfgKey, String cacheKey) {
+        if (cfg.containsKey(cfgKey) && cfg[cfgKey] != null) {
+          return int.tryParse(cfg[cfgKey].toString()) ?? 0;
+        }
+        return prefs.getInt('$prefix$cacheKey') ?? 0;
+      }
+
+      final fajr = readVal('offsetFajr', 'fajr');
+      final dhuhr = readVal('offsetDhuhr', 'dhuhr');
+      final asr = readVal('offsetAsr', 'asr');
+      final maghrib = readVal('offsetMaghrib', 'maghrib');
+      final isha = readVal('offsetIsha', 'isha');
+      final hijri = (cfg['hijriOffset'] != null)
+          ? (int.tryParse(cfg['hijriOffset'].toString()) ?? 0)
+          : (prefs.getInt('${prefix}hijri') ?? 0);
+
+      if (mounted) {
+        setState(() {
+          _fajrController.text = fajr.toString();
+          _dhuhrController.text = dhuhr.toString();
+          _asrController.text = asr.toString();
+          _maghribController.text = maghrib.toString();
+          _ishaController.text = isha.toString();
+          _hijriOffset = hijri.clamp(-5, 5);
+        });
+      }
+    } catch (e) {
+      debugPrint('Error loading prayer offsets: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _isLoading = false);
+      }
+    }
+  }
+
+  Future<void> _saveOffsets() async {
+    setState(() => _isSaving = true);
+    try {
+      final fajr = int.tryParse(_fajrController.text.trim()) ?? 0;
+      final dhuhr = int.tryParse(_dhuhrController.text.trim()) ?? 0;
+      final asr = int.tryParse(_asrController.text.trim()) ?? 0;
+      final maghrib = int.tryParse(_maghribController.text.trim()) ?? 0;
+      final isha = int.tryParse(_ishaController.text.trim()) ?? 0;
+      final hijri = _hijriOffset.clamp(-5, 5);
+
+      final success = await ref.read(apiServiceProvider).savePrayerOffsets(
+        fajr: fajr,
+        dhuhr: dhuhr,
+        asr: asr,
+        maghrib: maghrib,
+        isha: isha,
+        hijriOffset: hijri,
+      );
+
+      if (success) {
+        final prefs = await SharedPreferences.getInstance();
+        final prefix = _cachePrefix();
+        await prefs.setInt('${prefix}fajr', fajr);
+        await prefs.setInt('${prefix}dhuhr', dhuhr);
+        await prefs.setInt('${prefix}asr', asr);
+        await prefs.setInt('${prefix}maghrib', maghrib);
+        await prefs.setInt('${prefix}isha', isha);
+        await prefs.setInt('${prefix}hijri', hijri);
+        ref.read(statusPollingProvider.notifier).pollStatus();
+      }
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(success ? 'تم حفظ الإزاحات والتاريخ الهجري بنجاح' : 'فشل حفظ الإزاحات'),
+            backgroundColor: success ? Colors.green : Colors.redAccent,
+          ),
+        );
+      }
+    } catch (e) {
+      debugPrint('Error saving prayer offsets: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _isSaving = false);
+      }
+    }
+  }
+
+  void _stepController(TextEditingController ctrl, int delta) {
+    final cur = int.tryParse(ctrl.text.trim()) ?? 0;
+    setState(() {
+      ctrl.text = (cur + delta).clamp(-60, 60).toString();
+    });
+  }
+
+  Widget _buildStepperRow(String label, TextEditingController controller) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10.0),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 72,
+            child: Text(
+              label,
+              style: GoogleFonts.cairo(color: const Color(0xFFADCCFF), fontSize: 13, fontWeight: FontWeight.bold),
+            ),
+          ),
+          InkWell(
+            onTap: () => _stepController(controller, -1),
+            borderRadius: BorderRadius.circular(10),
+            child: Container(
+              width: 36,
+              height: 40,
+              decoration: BoxDecoration(
+                color: Colors.redAccent.withOpacity(0.14),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: Colors.redAccent.withOpacity(0.35)),
+              ),
+              child: const Icon(Icons.remove, color: Colors.redAccent, size: 18),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: SizedBox(
+              height: 40,
+              child: TextField(
+                controller: controller,
+                textAlign: TextAlign.center,
+                keyboardType: const TextInputType.numberWithOptions(signed: true),
+                style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.bold),
+                decoration: InputDecoration(
+                  hintText: '0',
+                  hintStyle: const TextStyle(color: Colors.white24),
+                  suffixText: 'د',
+                  suffixStyle: GoogleFonts.cairo(color: Colors.white38, fontSize: 11),
+                  filled: true,
+                  fillColor: Colors.black26,
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 10),
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide.none),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          InkWell(
+            onTap: () => _stepController(controller, 1),
+            borderRadius: BorderRadius.circular(10),
+            child: Container(
+              width: 36,
+              height: 40,
+              decoration: BoxDecoration(
+                color: const Color(0xFF00F2FE).withOpacity(0.14),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFF00F2FE).withOpacity(0.35)),
+              ),
+              child: const Icon(Icons.add, color: Color(0xFF00F2FE), size: 18),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hijriLabel = _hijriOffset == 0
+        ? '0 (تلقائي)'
+        : _hijriOffset > 0
+            ? '+$_hijriOffset ${_hijriOffset == 1 ? 'يوم' : _hijriOffset == 2 ? 'يومان' : 'أيام'}'
+            : '$_hijriOffset ${_hijriOffset == -1 ? 'يوم' : _hijriOffset == -2 ? 'يومان' : 'أيام'}';
+
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: const Color(0x7316132C),
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: Colors.white.withOpacity(0.08)),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withOpacity(0.05),
+            blurRadius: 15,
+            offset: const Offset(0, 8),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.tune, color: Color(0xFFF1C40F), size: 20),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'الإزاحات (دقائق) وتعديل التاريخ الهجري',
+                  style: GoogleFonts.cairo(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              if (_isLoading)
+                const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF00F2FE)),
+                ),
+            ],
+          ),
+          const Divider(color: Colors.white10, height: 24),
+          _buildStepperRow('الفجر', _fajrController),
+          _buildStepperRow('الظهر', _dhuhrController),
+          _buildStepperRow('العصر', _asrController),
+          _buildStepperRow('المغرب', _maghribController),
+          _buildStepperRow('العشاء', _ishaController),
+          const Divider(color: Colors.white10, height: 22),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF1C40F).withOpacity(0.07),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: const Color(0xFFF1C40F).withOpacity(0.28)),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.calendar_month, color: Color(0xFFF1C40F), size: 18),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'تعديل التاريخ الهجري (أيام)',
+                        style: GoogleFonts.cairo(color: const Color(0xFFF1C40F), fontSize: 12, fontWeight: FontWeight.bold),
+                      ),
+                      Text(
+                        hijriLabel,
+                        style: GoogleFonts.cairo(color: Colors.white70, fontSize: 11),
+                      ),
+                    ],
+                  ),
+                ),
+                InkWell(
+                  onTap: _hijriOffset <= -5 ? null : () => setState(() => _hijriOffset--),
+                  borderRadius: BorderRadius.circular(10),
+                  child: Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      color: Colors.black26,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: Colors.white12),
+                    ),
+                    child: Icon(Icons.remove, color: _hijriOffset <= -5 ? Colors.white24 : Colors.white, size: 16),
+                  ),
+                ),
+                SizedBox(
+                  width: 40,
+                  child: Text(
+                    '$_hijriOffset',
+                    textAlign: TextAlign.center,
+                    style: GoogleFonts.orbitron(color: const Color(0xFFF1C40F), fontSize: 14, fontWeight: FontWeight.bold),
+                  ),
+                ),
+                InkWell(
+                  onTap: _hijriOffset >= 5 ? null : () => setState(() => _hijriOffset++),
+                  borderRadius: BorderRadius.circular(10),
+                  child: Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      color: Colors.black26,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: Colors.white12),
+                    ),
+                    child: Icon(Icons.add, color: _hijriOffset >= 5 ? Colors.white24 : const Color(0xFFF1C40F), size: 16),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+          Row(
+            children: [
+              Expanded(
+                flex: 2,
+                child: ElevatedButton.icon(
+                  onPressed: _isSaving ? null : _saveOffsets,
+                  icon: _isSaving
+                      ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                      : const Icon(Icons.save, size: 16),
+                  label: Text('حفظ الإزاحات والتاريخ', style: GoogleFonts.cairo(fontWeight: FontWeight.bold, fontSize: 12)),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF8E44AD),
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                flex: 1,
+                child: OutlinedButton(
+                  onPressed: _isSaving
+                      ? null
+                      : () {
+                          setState(() {
+                            _fajrController.text = '0';
+                            _dhuhrController.text = '0';
+                            _asrController.text = '0';
+                            _maghribController.text = '0';
+                            _ishaController.text = '0';
+                            _hijriOffset = 0;
+                          });
+                        },
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.white70,
+                    side: BorderSide(color: Colors.white.withOpacity(0.2)),
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  child: Text('تصفير', style: GoogleFonts.cairo(fontWeight: FontWeight.bold, fontSize: 12)),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _DailyOffsetCard extends ConsumerStatefulWidget {
   const _DailyOffsetCard();
 
@@ -13872,7 +14387,7 @@ class _DailyOffsetCardState extends ConsumerState<_DailyOffsetCard> {
               height: 44,
               child: TextField(
                 controller: controller,
-                keyboardType: TextInputType.number,
+                keyboardType: const TextInputType.numberWithOptions(signed: true),
                 style: const TextStyle(color: Colors.white, fontSize: 14),
                 decoration: InputDecoration(
                   hintText: '0',
@@ -14792,6 +15307,260 @@ class _QuranRadioTabState extends ConsumerState<_QuranRadioTab> {
                           );
                         },
                       ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _NotificationSettingsCard extends ConsumerStatefulWidget {
+  const _NotificationSettingsCard();
+
+  @override
+  ConsumerState<_NotificationSettingsCard> createState() => _NotificationSettingsCardState();
+}
+
+class _NotificationSettingsCardState extends ConsumerState<_NotificationSettingsCard> {
+  NotificationPrefs _prefs = NotificationService.instance.prefs;
+  int _pendingCount = 0;
+  bool _isSyncing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshStatus();
+  }
+
+  Future<void> _refreshStatus() async {
+    final count = await NotificationService.instance.getPendingCount();
+    if (mounted) {
+      setState(() {
+        _prefs = NotificationService.instance.prefs;
+        _pendingCount = count;
+      });
+    }
+  }
+
+  Future<void> _updatePrefs(NotificationPrefs next) async {
+    setState(() => _prefs = next);
+    await NotificationService.instance.savePrefs(next);
+    await _refreshStatus();
+  }
+
+  Future<void> _resyncAll() async {
+    setState(() => _isSyncing = true);
+    try {
+      await NotificationService.instance.requestPermissions();
+      await ref.read(statusPollingProvider.notifier).pollStatus();
+      await ref.read(adhanConfigProvider.notifier).refresh();
+      await ref.read(alertsProvider.notifier).refresh();
+      await ref.read(gpioProvider.notifier).refresh();
+      await ref.read(maghribAlertsProvider.notifier).refresh();
+      await NotificationService.instance.restoreAndScheduleCached(force: true);
+      await _refreshStatus();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('تم تحديث ومزامنة جميع الإشعارات بنجاح ($_pendingCount إشعار مجدول)'),
+            backgroundColor: Colors.green,
+          ),
+        );
+      }
+    } catch (e) {
+      debugPrint('Error resyncing notifications: $e');
+    } finally {
+      if (mounted) setState(() => _isSyncing = false);
+    }
+  }
+
+  Widget _buildToggleRow({
+    required IconData icon,
+    required Color iconColor,
+    required String title,
+    required String subtitle,
+    required bool value,
+    required ValueChanged<bool>? onChanged,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(
+          color: Colors.black26,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: Colors.white.withOpacity(0.05)),
+        ),
+        child: Row(
+          children: [
+            Icon(icon, color: iconColor, size: 19),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: GoogleFonts.cairo(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
+                  ),
+                  Text(
+                    subtitle,
+                    style: GoogleFonts.cairo(color: Colors.white54, fontSize: 11),
+                  ),
+                ],
+              ),
+            ),
+            Switch(
+              value: value,
+              activeColor: const Color(0xFF00F2FE),
+              onChanged: onChanged,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = _prefs.masterEnabled;
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: const Color(0x7316132C),
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: Colors.white.withOpacity(0.08)),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withOpacity(0.05),
+            blurRadius: 15,
+            offset: const Offset(0, 8),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.notifications_active_outlined, color: Color(0xFF00F2FE), size: 22),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'نظام الإشعارات والتنبيهات الفورية',
+                      style: GoogleFonts.cairo(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15),
+                    ),
+                    Text(
+                      'إشعارات دقيقة للأذان والتنبيهات والمداخل والمخارج ($_pendingCount مجدول)',
+                      style: GoogleFonts.cairo(color: const Color(0xFFADCCFF), fontSize: 11),
+                    ),
+                  ],
+                ),
+              ),
+              Switch(
+                value: enabled,
+                activeColor: const Color(0xFF00F2FE),
+                onChanged: (v) => _updatePrefs(_prefs.copyWith(masterEnabled: v)),
+              ),
+            ],
+          ),
+          const Divider(color: Colors.white10, height: 22),
+          _buildToggleRow(
+            icon: Icons.mosque_outlined,
+            iconColor: const Color(0xFFF1C40F),
+            title: 'مواقيت الأذان',
+            subtitle: 'إشعار دقيق عند دخول وقت كل صلاة',
+            value: _prefs.adhanEnabled,
+            onChanged: enabled ? (v) => _updatePrefs(_prefs.copyWith(adhanEnabled: v)) : null,
+          ),
+          _buildToggleRow(
+            icon: Icons.timer_outlined,
+            iconColor: const Color(0xFF00F2FE),
+            title: 'مواقيت الإقامة',
+            subtitle: 'إشعار عند حلول موعد إقامة الصلاة',
+            value: _prefs.iqamaEnabled,
+            onChanged: enabled ? (v) => _updatePrefs(_prefs.copyWith(iqamaEnabled: v)) : null,
+          ),
+          _buildToggleRow(
+            icon: Icons.alarm_on_outlined,
+            iconColor: const Color(0xFFBF5AF2),
+            title: 'التنبيهات المجدولة والمغرب والعيد',
+            subtitle: 'انطلاق التنبيهات اليومية/الأسبوعية/الشهرية وما قبل المغرب والتكبيرات',
+            value: _prefs.alertsEnabled,
+            onChanged: enabled ? (v) => _updatePrefs(_prefs.copyWith(alertsEnabled: v)) : null,
+          ),
+          _buildToggleRow(
+            icon: Icons.bolt_outlined,
+            iconColor: Colors.greenAccent,
+            title: 'المخارج والأجهزة (GPIO Outputs)',
+            subtitle: 'إشعار عند تشغيل أو إيقاف أي مخرج (يدوياً، مجدولاً، أو مع تنبيه)',
+            value: _prefs.gpioOutputsEnabled,
+            onChanged: enabled ? (v) => _updatePrefs(_prefs.copyWith(gpioOutputsEnabled: v)) : null,
+          ),
+          _buildToggleRow(
+            icon: Icons.sensors_outlined,
+            iconColor: Colors.orangeAccent,
+            title: 'المداخل وإشارات الدخول (GPIO Inputs)',
+            subtitle: 'إشعار فوري عند استلام إشارة دخول من أي مدخل أو حساس',
+            value: _prefs.gpioInputsEnabled,
+            onChanged: enabled ? (v) => _updatePrefs(_prefs.copyWith(gpioInputsEnabled: v)) : null,
+          ),
+          _buildToggleRow(
+            icon: Icons.waving_hand_outlined,
+            iconColor: Colors.lightBlueAccent,
+            title: 'الحضور والترحيب الذكي',
+            subtitle: 'إشعار عند رصد حضور أو مغادرة الأجهزة المسجلة',
+            value: _prefs.presenceEnabled,
+            onChanged: enabled ? (v) => _updatePrefs(_prefs.copyWith(presenceEnabled: v)) : null,
+          ),
+          _buildToggleRow(
+            icon: Icons.warning_amber_rounded,
+            iconColor: Colors.redAccent,
+            title: 'تنبيهات أخطاء النظام',
+            subtitle: 'إشعار فوري في حال فقدان ملف صوتي أو خطأ في البطاقة/الشبكة',
+            value: _prefs.systemErrorsEnabled,
+            onChanged: enabled ? (v) => _updatePrefs(_prefs.copyWith(systemErrorsEnabled: v)) : null,
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: ElevatedButton.icon(
+                  onPressed: _isSyncing ? null : _resyncAll,
+                  icon: _isSyncing
+                      ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                      : const Icon(Icons.sync, size: 16),
+                  label: Text('مزامنة الجدولة', style: GoogleFonts.cairo(fontWeight: FontWeight.bold, fontSize: 12)),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF00F2FE).withOpacity(0.16),
+                    foregroundColor: const Color(0xFF00F2FE),
+                    side: BorderSide(color: const Color(0xFF00F2FE).withOpacity(0.35)),
+                    padding: const EdgeInsets.symmetric(vertical: 11),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: ElevatedButton.icon(
+                  onPressed: () async {
+                    await NotificationService.instance.requestPermissions();
+                    await NotificationService.instance.showTestNotification();
+                  },
+                  icon: const Icon(Icons.notifications_outlined, size: 16),
+                  label: Text('تجربة إشعار', style: GoogleFonts.cairo(fontWeight: FontWeight.bold, fontSize: 12)),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF8E44AD),
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 11),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                ),
+              ),
+            ],
           ),
         ],
       ),

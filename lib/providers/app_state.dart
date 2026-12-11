@@ -238,6 +238,8 @@ class StatusPollingNotifier extends StateNotifier<DeviceStatusModel> {
   Timer? _pollingTimer;
   Timer? _countdownTimer;
   DateTime? _lastAutoTimeSync;
+  int _pollTickCount = 0;
+  bool _isPollingLogs = false;
 
   StatusPollingNotifier(this._ref) : super(DeviceStatusModel());
 
@@ -274,8 +276,10 @@ class StatusPollingNotifier extends StateNotifier<DeviceStatusModel> {
 
   void stopPolling() {
     _isPaused = false;
+    _pollTickCount = 0;
     _pollingTimer?.cancel();
     _countdownTimer?.cancel();
+    NotificationService.instance.resetLiveMonitor();
     state = DeviceStatusModel();
   }
 
@@ -345,15 +349,65 @@ class StatusPollingNotifier extends StateNotifier<DeviceStatusModel> {
       
       _updateNextPrayerCountdown();
 
+      final isEid = status['eidMode'] ?? false;
       if (prayerTimesMap.isNotEmpty) {
         final adhanConfig = _ref.read(adhanConfigProvider).valueOrNull;
         NotificationService.instance.schedulePrayerNotifications(
           prayerTimes: prayerTimesMap,
           iqamaConfig: adhanConfig,
         );
+        final cachedAlerts = _ref.read(alertsProvider).valueOrNull;
+        if (cachedAlerts != null) {
+          NotificationService.instance.scheduleCustomAlerts(
+            cachedAlerts,
+            isEidMode: isEid,
+            prayerTimesOverride: prayerTimesMap,
+          );
+        }
+        final cachedMaghrib = _ref.read(maghribAlertsProvider).valueOrNull;
+        if (cachedMaghrib != null) {
+          NotificationService.instance.scheduleMaghribAlerts(
+            maghribConfig: {
+              'offset': cachedMaghrib.offset,
+              'skipAdhan': cachedMaghrib.skipAdhan,
+              'skipIqama': cachedMaghrib.skipIqama,
+              'alerts': cachedMaghrib.alerts,
+            },
+            prayerTimesOverride: prayerTimesMap,
+            isEidMode: isEid,
+          );
+        }
+      }
+
+      // Live ESP32 event monitoring (alerts, GPIO inputs/outputs, presence, errors) every ~6s
+      _pollTickCount++;
+      if (_pollTickCount == 1 || _pollTickCount % 2 == 0) {
+        _pollLiveDeviceEvents();
       }
     } catch (e) {
       debugPrint('Error during polling: $e');
+    }
+  }
+
+  Future<void> _pollLiveDeviceEvents() async {
+    if (_isPollingLogs || _isPaused) return;
+    final ip = _api.ipAddress;
+    if (ip == null || ip.isEmpty) return;
+    _isPollingLogs = true;
+    try {
+      final logs = await _api.getSystemLogs(limit: 25);
+      if (logs.isNotEmpty) {
+        final gpioModel = _ref.read(gpioProvider).valueOrNull;
+        await NotificationService.instance.processDeviceLogs(
+          deviceIp: ip,
+          logs: logs,
+          gpioMappings: gpioModel?.mappings,
+        );
+      }
+    } catch (e) {
+      debugPrint('Error polling live device events: $e');
+    } finally {
+      _isPollingLogs = false;
     }
   }
 
@@ -560,7 +614,12 @@ class AlertsStateNotifier extends StateNotifier<AsyncValue<List<dynamic>>> {
       final res = await _api.getAlertsList();
       if (mounted) {
         state = AsyncValue.data(res);
-        NotificationService.instance.scheduleCustomAlerts(res);
+        final statusState = _ref.read(statusPollingProvider);
+        NotificationService.instance.scheduleCustomAlerts(
+          res,
+          isEidMode: statusState.isEidMode,
+          prayerTimesOverride: statusState.prayerTimes.isNotEmpty ? statusState.prayerTimes : null,
+        );
       }
     } catch (e, stack) {
       if (mounted) {
@@ -631,12 +690,14 @@ class GpioStateNotifier extends StateNotifier<AsyncValue<GpioStateModel>> {
         _api.getGpioInputStates(),
       ]);
       if (mounted) {
+        final schedulesList = batch1[1] as List<dynamic>;
         state = AsyncValue.data(GpioStateModel(
           mappings: batch1[0] as Map<String, dynamic>,
-          schedules: batch1[1] as List<dynamic>,
+          schedules: schedulesList,
           outputStates: batch2[0],
           inputStates: batch2[1],
         ));
+        NotificationService.instance.scheduleGpioSchedules(schedulesList);
       }
     } catch (e, stack) {
       if (mounted) {
@@ -1297,6 +1358,17 @@ class MaghribAlertsNotifier extends StateNotifier<AsyncValue<MaghribState>> {
           skipIqama: skipIqama,
           alerts: parsedAlerts,
         ));
+        final statusState = _ref.read(statusPollingProvider);
+        NotificationService.instance.scheduleMaghribAlerts(
+          maghribConfig: {
+            'offset': currentOffset,
+            'skipAdhan': skipAdhan,
+            'skipIqama': skipIqama,
+            'alerts': parsedAlerts,
+          },
+          prayerTimesOverride: statusState.prayerTimes.isNotEmpty ? statusState.prayerTimes : null,
+          isEidMode: statusState.isEidMode,
+        );
       }
     } catch (e, stack) {
       if (mounted) {
