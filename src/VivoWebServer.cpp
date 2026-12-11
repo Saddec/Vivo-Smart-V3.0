@@ -1144,6 +1144,9 @@ void startWebServer() {
     });
 
     server.on("/api/status", HTTP_GET, [](AsyncWebServerRequest *request) {
+        if (request->client() != nullptr) {
+            notifyPresenceClientIp(request->client()->remoteIP());
+        }
         String token = postValue(request, "token", "");
         if (token.length() == 0 && request->hasHeader("X-Session-Token")) {
             token = request->getHeader("X-Session-Token")->value();
@@ -1562,7 +1565,7 @@ void startWebServer() {
     });
 
     server.on("/api/prayer/config", HTTP_GET, [](AsyncWebServerRequest *request) {
-        DynamicJsonDocument doc(512);
+        DynamicJsonDocument doc(768);
         Preferences localPrefs;
         localPrefs.begin("prayer_cfg", true);
         String savedCountry = localPrefs.getString("country", "Egypt");
@@ -1576,8 +1579,21 @@ void startWebServer() {
         doc["method"] = method;
         doc["defaultMethod"] = PrayerTimesEngine::getDefaultMethod(savedCountry);
         doc["hijriOffset"] = currentPrayerConfig.hijriOffset;
+        doc["offsetFajr"] = currentPrayerConfig.offsetFajr;
+        doc["offsetDhuhr"] = currentPrayerConfig.offsetDhuhr;
+        doc["offsetAsr"] = currentPrayerConfig.offsetAsr;
+        doc["offsetMaghrib"] = currentPrayerConfig.offsetMaghrib;
+        doc["offsetIsha"] = currentPrayerConfig.offsetIsha;
         doc["egyptDst"] = localPrefs.getBool("egyptDst", true);
         localPrefs.end();
+
+        Preferences manPrefs;
+        manPrefs.begin("prayer_manual", true);
+        bool manualEnabled = manPrefs.getBool("enabled", false);
+        manPrefs.end();
+        doc["manualEnabled"] = manualEnabled;
+        doc["calendarOnly"] = CSVManager::isCalendarOnly();
+        doc["csvFallback"] = CSVManager::isCalendarFallback();
         sendJson(request, doc);
     });
 
@@ -2180,6 +2196,9 @@ void startWebServer() {
     });
     server.on("/api/presence/status", HTTP_GET, [](AsyncWebServerRequest *request) {
         g_lastWebActivityMs = millis();
+        if (request->client() != nullptr) {
+            notifyPresenceClientIp(request->client()->remoteIP());
+        }
         request->send(200, "application/json", getPresenceStatusJson());
     });
     server.on("/api/presence/scan-wifi", HTTP_GET, [](AsyncWebServerRequest *request) {

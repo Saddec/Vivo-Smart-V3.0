@@ -14,6 +14,11 @@
 #include <lwip/ip4_addr.h>
 #include <lwip/netif.h>
 #include <lwip/tcpip.h>
+#include <lwip/sockets.h>
+#include <lwip/icmp.h>
+#include <lwip/inet_chksum.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <vector>
 #include <algorithm>
 
@@ -69,6 +74,118 @@ static void safeArpSnapshot(std::vector<SafeArpEntry>& outEntries) {
     for (size_t i = 0; i < count; i++) {
         outEntries.push_back(tmp[i]);
     }
+}
+
+static void safeArpSendRequest(IPAddress targetIp) {
+    if (targetIp == IPAddress(0,0,0,0)) return;
+    ip4_addr_t ip4;
+    ip4.addr = (uint32_t)targetIp;
+#ifdef LOCK_TCPIP_CORE
+    LOCK_TCPIP_CORE();
+#endif
+    if (netif_default != nullptr) {
+        etharp_request(netif_default, &ip4);
+    }
+#ifdef LOCK_TCPIP_CORE
+    UNLOCK_TCPIP_CORE();
+#endif
+}
+
+// Active L3 (ICMP Echo) + L4 (non-blocking TCP SYN) unicast wakeup probe.
+// Forces the router to buffer a unicast frame via TIM (waking sleeping Android/Honor/iOS Wi-Fi),
+// keeps lwIP's ARP entry actively used so lwIP triggers unicast ARP renewal before 300s ARP_MAXAGE,
+// and confirms live OS kernel response (ICMP Reply or TCP RST/ECONNREFUSED).
+static bool probeHostActiveL3L4(IPAddress targetIp, uint16_t tcpPort, int timeoutMs) {
+    if (WiFi.status() != WL_CONNECTED) return false;
+    if (targetIp == IPAddress(0,0,0,0) || targetIp == WiFi.localIP()) return false;
+
+    static uint16_t icmpSeq = 1;
+    bool responded = false;
+
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = (uint32_t)targetIp;
+
+    // 1. Open non-blocking TCP socket to send unicast SYN (phones reply with RST -> ECONNREFUSED!)
+    int tcpSock = lwip_socket(AF_INET, SOCK_STREAM, 0);
+    if (tcpSock >= 0) {
+        int flags = lwip_fcntl(tcpSock, F_GETFL, 0);
+        lwip_fcntl(tcpSock, F_SETFL, flags | O_NONBLOCK);
+        dst.sin_port = htons(tcpPort);
+        int rc = lwip_connect(tcpSock, (struct sockaddr *)&dst, sizeof(dst));
+        if (rc == 0) {
+            responded = true;
+        } else if (errno == ECONNREFUSED) {
+            responded = true;
+        }
+    }
+
+    // 2. Also send a unicast ICMP Echo Request (Ping) if raw ICMP socket is available
+    int icmpSock = -1;
+    uint16_t mySeq = icmpSeq++;
+    if (!responded) {
+        icmpSock = lwip_socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+        if (icmpSock >= 0) {
+            int flags = lwip_fcntl(icmpSock, F_GETFL, 0);
+            lwip_fcntl(icmpSock, F_SETFL, flags | O_NONBLOCK);
+            struct icmp_echo_hdr iecho;
+            memset(&iecho, 0, sizeof(iecho));
+            ICMPH_TYPE_SET(&iecho, ICMP_ECHO);
+            ICMPH_CODE_SET(&iecho, 0);
+            iecho.id = htons(0x5653); // "VS"
+            iecho.seqno = htons(mySeq);
+            iecho.chksum = inet_chksum(&iecho, sizeof(iecho));
+            dst.sin_port = 0;
+            lwip_sendto(icmpSock, &iecho, sizeof(iecho), 0, (struct sockaddr *)&dst, sizeof(dst));
+        }
+    }
+
+    // 3. Poll gently up to timeoutMs for TCP RST/connect OR ICMP Echo Reply
+    if (!responded && (tcpSock >= 0 || icmpSock >= 0)) {
+        unsigned long startMs = millis();
+        while ((int)(millis() - startMs) < timeoutMs && !responded) {
+            if (tcpSock >= 0) {
+                fd_set wfds;
+                FD_ZERO(&wfds);
+                FD_SET(tcpSock, &wfds);
+                struct timeval tv;
+                tv.tv_sec = 0;
+                tv.tv_usec = 0;
+                if (lwip_select(tcpSock + 1, NULL, &wfds, NULL, &tv) > 0) {
+                    int soErr = 0;
+                    socklen_t len = sizeof(soErr);
+                    if (lwip_getsockopt(tcpSock, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0) {
+                        if (soErr == 0 || soErr == ECONNREFUSED || soErr == ECONNRESET) {
+                            responded = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (icmpSock >= 0 && !responded) {
+                uint8_t buf[64];
+                struct sockaddr_in from;
+                socklen_t fromLen = sizeof(from);
+                int rlen = lwip_recvfrom(icmpSock, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fromLen);
+                if (rlen >= 28 && from.sin_addr.s_addr == (uint32_t)targetIp) {
+                    uint8_t ihl = (buf[0] & 0x0F) * 4;
+                    if (rlen >= ihl + (int)sizeof(struct icmp_echo_hdr)) {
+                        struct icmp_echo_hdr *reply = (struct icmp_echo_hdr *)(buf + ihl);
+                        if (ICMPH_TYPE(reply) == ICMP_ER && reply->id == htons(0x5653)) {
+                            responded = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            vTaskDelay(pdMS_TO_TICKS(30));
+        }
+    }
+
+    if (tcpSock >= 0) lwip_close(tcpSock);
+    if (icmpSock >= 0) lwip_close(icmpSock);
+    return responded;
 }
 
 static void refreshGatewayArpQuick() {
@@ -134,6 +251,9 @@ static void savePresenceConfigInternal() {
 
         snprintf(key, sizeof(key), "d%u_gw", i);
         prefs.putBool(key, currentConfig.devices[i].isGateway);
+
+        snprintf(key, sizeof(key), "d%u_ip", i);
+        prefs.putString(key, currentConfig.devices[i].lastIp);
     }
     prefs.end();
 }
@@ -181,11 +301,17 @@ static void loadPresenceConfig() {
             snprintf(key, sizeof(key), "d%u_gw", i);
             currentConfig.devices[i].isGateway = prefs.getBool(key, false);
 
+            snprintf(key, sizeof(key), "d%u_ip", i);
+            String dIp = prefs.getString(key, "");
+            strncpy(currentConfig.devices[i].lastIp, dIp.c_str(), sizeof(currentConfig.devices[i].lastIp) - 1);
+
             currentConfig.devices[i].state = PRESENCE_PRESENT; // Prevent immediate boot trigger
             unsigned long bootNow = millis();
             currentConfig.devices[i].lastSeenTime = (bootNow > 0) ? bootNow : 1;
             currentConfig.devices[i].lastTriggerTime = 0;
             currentConfig.devices[i].awaySinceTime = 0;
+            currentConfig.devices[i].lastKeepAliveTime = 0;
+            currentConfig.devices[i].verifyFailCount = 0;
             currentConfig.devices[i].lastRssi = -100;
         }
         prefs.end();
@@ -337,6 +463,8 @@ bool addOrUpdatePresenceDevice(int id, const char* name, const char* mac, const 
     dev.state = PRESENCE_PRESENT; // Start as present to prevent accidental immediate firing
     dev.lastTriggerTime = millis();
     dev.lastSeenTime = millis();
+    dev.lastKeepAliveTime = 0;
+    dev.verifyFailCount = 0;
     dev.lastRssi = -100;
 
     savePresenceConfigInternal();
@@ -1038,68 +1166,78 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
                 resolvedIps[d][15] = '\0';
                 IPAddress foundIp(ip4_addr1(&eIp), ip4_addr2(&eIp), ip4_addr3(&eIp), ip4_addr4(&eIp));
                 gatewayHintFlags[d] = (foundIp == gw) ? 1 : 0;
+
+                // CRITICAL: Actively send a unicast L3/L4 keep-alive every 90s BEFORE lwIP's 300s ARP_MAXAGE expires!
+                // This keeps the ARP entry actively used so lwIP triggers UNICAST ARP renewal directly to the phone's MAC
+                // (waking sleeping phones via router TIM instead of silently evicting ARP at 5 minutes and falling back to broadcast ARP).
+                if (foundIp != gw && foundIp != myIp &&
+                    (cfg.devices[d].lastKeepAliveTime == 0 || (now - cfg.devices[d].lastKeepAliveTime >= 90000UL))) {
+                    probeHostActiveL3L4(foundIp, 62078, 220);
+                    lockPresence();
+                    if (d < currentConfig.deviceCount && strcasecmp(currentConfig.devices[d].mac, cfg.devices[d].mac) == 0) {
+                        currentConfig.devices[d].lastKeepAliveTime = millis();
+                    }
+                    unlockPresence();
+                }
             }
         }
     }
 
-    // 5. Thread-safe UDP ARP probe for unmatched devices that have a known lastIp
-    //    Send 2 probes across ~500ms DTIM window so sleeping Android/iOS phones wake and answer ARP reliably
-    bool anyProbed = false;
-    {
-        for (int attempt = 0; attempt < 2; attempt++) {
-            WiFiUDP udp;
-            bool udpOpened = false;
-            bool sentThisAttempt = false;
-            for (uint8_t d = 0; d < cfg.deviceCount; d++) {
-                if (cfg.devices[d].enabled && !matchedFlags[d] && strlen(resolvedIps[d]) > 0) {
-                    IPAddress tip;
-                    if (tip.fromString(resolvedIps[d]) && tip != IPAddress(0,0,0,0) && tip != myIp) {
-                        if (!udpOpened) udpOpened = udp.begin(0);
-                        if (udpOpened) {
-                            udp.beginPacket(tip, attempt == 0 ? 9 : 5353);
-                            udp.write(0);
-                            udp.endPacket();
-                            anyProbed = true;
-                            sentThisAttempt = true;
-                        }
-                    }
-                }
-            }
-            if (udpOpened) udp.stop();
-            if (!sentThisAttempt) break;
+    // 5. Multi-protocol L2/L3/L4 wakeup probe for unmatched devices with a known lastIp
+    //    Spans ~1.35s across 3 bursts (direct etharp_request + ICMP Ping + TCP SYN) to reliably wake
+    //    sleeping Android / Honor / iOS phones across DTIM sleep intervals (up to 10 beacons).
+    static const uint16_t probePorts[3] = {62078, 5353, 80};
+    for (int attempt = 0; attempt < 3; attempt++) {
+        bool anyToProbe = false;
+        for (uint8_t d = 0; d < cfg.deviceCount; d++) {
+            if (cfg.devices[d].enabled && !matchedFlags[d] && strlen(resolvedIps[d]) > 0) {
+                IPAddress tip;
+                if (tip.fromString(resolvedIps[d]) && tip != IPAddress(0,0,0,0) && tip != myIp) {
+                    anyToProbe = true;
+                    safeArpSendRequest(tip);
+                    bool l3l4Alive = probeHostActiveL3L4(tip, probePorts[attempt], 360);
 
-            bool allResolved = true;
-            for (int w = 0; w < 5; w++) {
-                vTaskDelay(pdMS_TO_TICKS(50));
-                allResolved = true;
-                for (uint8_t d = 0; d < cfg.deviceCount; d++) {
-                    if (cfg.devices[d].enabled && !matchedFlags[d] && strlen(resolvedIps[d]) > 0) {
-                        IPAddress tip;
-                        uint8_t macOut[6];
-                        if (tip.fromString(resolvedIps[d])) {
-                            if (safeArpFindMac(tip, macOut)) {
-                                char mBuf[18];
-                                snprintf(mBuf, sizeof(mBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
-                                         macOut[0], macOut[1], macOut[2],
-                                         macOut[3], macOut[4], macOut[5]);
-                                if (strcasecmp(cfg.devices[d].mac, mBuf) == 0) {
-                                    matchedFlags[d] = true;
-                                    gatewayHintFlags[d] = (tip == gw) ? 1 : 0;
-                                } else {
-                                    // IP was reassigned to a different MAC via DHCP; clear stale lastIp
-                                    resolvedIps[d][0] = '\0';
-                                }
-                            } else {
-                                allResolved = false;
+                    uint8_t macOut[6];
+                    if (safeArpFindMac(tip, macOut)) {
+                        char mBuf[18];
+                        snprintf(mBuf, sizeof(mBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                                 macOut[0], macOut[1], macOut[2],
+                                 macOut[3], macOut[4], macOut[5]);
+                        if (strcasecmp(cfg.devices[d].mac, mBuf) == 0) {
+                            matchedFlags[d] = true;
+                            gatewayHintFlags[d] = (tip == gw) ? 1 : 0;
+                        } else if (!l3l4Alive) {
+                            // IP was reassigned to a different MAC via DHCP; clear stale lastIp
+                            resolvedIps[d][0] = '\0';
+                        }
+                    } else if (l3l4Alive) {
+                        // Host replied at L3/L4; give lwIP a brief moment to settle ARP and verify MAC
+                        vTaskDelay(pdMS_TO_TICKS(60));
+                        if (safeArpFindMac(tip, macOut)) {
+                            char mBuf[18];
+                            snprintf(mBuf, sizeof(mBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                                     macOut[0], macOut[1], macOut[2],
+                                     macOut[3], macOut[4], macOut[5]);
+                            if (strcasecmp(cfg.devices[d].mac, mBuf) == 0) {
+                                matchedFlags[d] = true;
+                                gatewayHintFlags[d] = (tip == gw) ? 1 : 0;
                             }
                         }
                     }
                 }
-                if (allResolved) break;
             }
-            if (allResolved) break;
         }
-        (void)anyProbed;
+        if (!anyToProbe) break;
+
+        bool allResolved = true;
+        for (uint8_t d = 0; d < cfg.deviceCount; d++) {
+            if (cfg.devices[d].enabled && !matchedFlags[d] && strlen(resolvedIps[d]) > 0) {
+                allResolved = false;
+                break;
+            }
+        }
+        if (allResolved) break;
+        vTaskDelay(pdMS_TO_TICKS(90));
     }
 
     // 6. Non-blocking rate-limited background subnet ARP sweep for unmatched NON-gateway LAN devices
@@ -1123,6 +1261,35 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
         lastSubnetSweepTime = now;
         triggerNetworkScanAsync(true);
     }
+}
+
+void notifyPresenceClientIp(IPAddress clientIp) {
+    if (clientIp == IPAddress(0,0,0,0) || WiFi.status() != WL_CONNECTED) return;
+    uint8_t mac[6];
+    if (!safeArpFindMac(clientIp, mac)) return;
+
+    char mBuf[18];
+    snprintf(mBuf, sizeof(mBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    String ipStr = clientIp.toString();
+    unsigned long now = millis();
+
+    lockPresence();
+    for (uint8_t i = 0; i < currentConfig.deviceCount; i++) {
+        PresenceDevice& dev = currentConfig.devices[i];
+        if (!dev.enabled || strcasecmp(dev.mac, mBuf) != 0) continue;
+        if (ipStr.length() > 0 && strncmp(dev.lastIp, ipStr.c_str(), sizeof(dev.lastIp)) != 0) {
+            strncpy(dev.lastIp, ipStr.c_str(), sizeof(dev.lastIp) - 1);
+            dev.lastIp[sizeof(dev.lastIp) - 1] = '\0';
+        }
+        if (dev.state == PRESENCE_PRESENT) {
+            dev.lastSeenTime = now;
+            dev.verifyFailCount = 0;
+        }
+        netScanMatchedAt[i] = now;
+        break;
+    }
+    unlockPresence();
 }
 
 void updatePresenceManager() {
@@ -1192,7 +1359,8 @@ void updatePresenceManager() {
     // Process each device independently and persist discovered lastIp / isGateway
     lockPresence();
     bool welcomeTriggeredThisLoop = false;
-    bool gatewayFlagChanged = false;
+    bool configDirty = false;
+    bool triggerPreVacateSweep = false;
     unsigned long postScanNow = millis();
 
     for (uint8_t i = 0; i < currentConfig.deviceCount; i++) {
@@ -1209,6 +1377,7 @@ void updatePresenceManager() {
             if (strlen(resolvedIps[i]) > 0 && strncmp(dev.lastIp, resolvedIps[i], sizeof(dev.lastIp)) != 0) {
                 strncpy(dev.lastIp, resolvedIps[i], sizeof(dev.lastIp) - 1);
                 dev.lastIp[sizeof(dev.lastIp) - 1] = '\0';
+                configDirty = true;
             } else if (!discoveredByNetScan && strlen(cfg.devices[i].lastIp) > 0 && strlen(resolvedIps[i]) == 0) {
                 // Step 5 explicitly cleared stale DHCP IP after detecting a different MAC
                 dev.lastIp[0] = '\0';
@@ -1218,7 +1387,7 @@ void updatePresenceManager() {
             bool newGw = (gatewayHint[i] == 1);
             if (dev.isGateway != newGw) {
                 dev.isGateway = newGw;
-                gatewayFlagChanged = true;
+                configDirty = true;
             }
         }
 
@@ -1226,13 +1395,17 @@ void updatePresenceManager() {
 
         if (isPresentNow) {
             dev.lastSeenTime = postScanNow;
+            dev.verifyFailCount = 0;
 
             if (dev.state == PRESENCE_AWAY) {
                 unsigned long cooldownMs = cfg.cooldownMinutes * 60000UL;
                 bool cooldownExpired = (dev.lastTriggerTime == 0) || (postScanNow - dev.lastTriggerTime >= cooldownMs);
                 bool inQuiet = isCurrentTimeInQuietHours(cfg);
-                // Short 15s anti-bounce only (device already waited full vacateMinutes to enter AWAY)
-                bool minAwaySatisfied = (dev.awaySinceTime == 0) || (postScanNow - dev.awaySinceTime >= 15000UL);
+                // Anti-bounce protection:
+                // - Gateway/hotspot devices disconnect cleanly -> 15s anti-bounce
+                // - LAN phones (Android/Honor/iOS) can sleep briefly -> require >= 90s confirmed AWAY
+                unsigned long minAwayMs = dev.isGateway ? 15000UL : 90000UL;
+                bool minAwaySatisfied = (dev.awaySinceTime == 0) || (postScanNow - dev.awaySinceTime >= minAwayMs);
 
                 if (cooldownExpired && !inQuiet && minAwaySatisfied && !welcomeTriggeredThisLoop) {
                     if (strlen(dev.welcomeFile) > 0) {
@@ -1267,17 +1440,35 @@ void updatePresenceManager() {
             unsigned long vacateMs = effVacateMins * 60000UL;
             if (dev.lastSeenTime > 0 && (postScanNow - dev.lastSeenTime >= vacateMs)) {
                 if (dev.state != PRESENCE_AWAY) {
+                    // Pre-Departure Deep Verification for non-gateway LAN phones:
+                    // Require 4 consecutive failed deep-probe cycles (~60s extra) + a background subnet sweep
+                    // before declaring AWAY, preventing false departures caused by phone Wi-Fi Doze sleep.
+                    if (!dev.isGateway) {
+                        if (dev.verifyFailCount < 4) {
+                            dev.verifyFailCount++;
+                            if (dev.verifyFailCount == 1) {
+                                triggerPreVacateSweep = true;
+                            }
+                            continue;
+                        }
+                    }
                     Serial.printf("[Presence] Device [%s] (%s) departed. State -> AWAY.\n", dev.name, dev.mac);
                     LOG_SYS("PRESENCE", "Device %s (%s) departed.", dev.name, dev.mac);
                     dev.state = PRESENCE_AWAY;
                     dev.awaySinceTime = postScanNow;
+                    dev.verifyFailCount = 0;
                 }
             }
         }
     }
 
-    if (gatewayFlagChanged) {
+    if (configDirty) {
         savePresenceConfigInternal();
     }
     unlockPresence();
+
+    if (triggerPreVacateSweep && wifiConnected && audioManager.getState() == AUDIO_IDLE && !isNetworkScanRunning()) {
+        lastSubnetSweepTime = millis();
+        triggerNetworkScanAsync(true);
+    }
 }

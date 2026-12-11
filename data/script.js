@@ -913,6 +913,11 @@ function loadCountries() {
         if ($('offsetHijri') && cfg.hijriOffset !== undefined) {
           $('offsetHijri').value = cfg.hijriOffset;
         }
+        if ($('offsetFajr') && cfg.offsetFajr !== undefined) $('offsetFajr').value = cfg.offsetFajr;
+        if ($('offsetDhuhr') && cfg.offsetDhuhr !== undefined) $('offsetDhuhr').value = cfg.offsetDhuhr;
+        if ($('offsetAsr') && cfg.offsetAsr !== undefined) $('offsetAsr').value = cfg.offsetAsr;
+        if ($('offsetMaghrib') && cfg.offsetMaghrib !== undefined) $('offsetMaghrib').value = cfg.offsetMaghrib;
+        if ($('offsetIsha') && cfg.offsetIsha !== undefined) $('offsetIsha').value = cfg.offsetIsha;
         if ($('egyptDstToggle') && cfg.egyptDst !== undefined) {
           $('egyptDstToggle').checked = cfg.egyptDst;
         }

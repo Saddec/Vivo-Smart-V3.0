@@ -22,6 +22,8 @@ struct PresenceDevice {
     unsigned long lastSeenTime;
     unsigned long lastTriggerTime;
     unsigned long awaySinceTime;
+    unsigned long lastKeepAliveTime;
+    uint8_t verifyFailCount;
     int lastRssi;
     char lastIp[16];
 };
@@ -44,6 +46,7 @@ struct PresenceConfig {
 
 void initPresenceManager();
 void updatePresenceManager();
+void notifyPresenceClientIp(IPAddress clientIp);
 PresenceConfig getPresenceConfig();
 void setPresenceConfig(const PresenceConfig& cfg);
 uint8_t getPresenceVolume();
