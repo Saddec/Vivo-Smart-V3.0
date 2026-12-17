@@ -9,6 +9,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../providers/app_state.dart';
 import '../services/notification_service.dart';
+import 'cloud_remote_screen.dart';
 
 class DashboardScreen extends ConsumerStatefulWidget {
   const DashboardScreen({super.key});
@@ -1223,6 +1224,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                     ],
                   ),
                   actions: [
+                    IconButton(
+                      tooltip: 'التحكم السحابي عن بُعد (Cloud MQTT)',
+                      icon: const Icon(Icons.cloud_outlined, color: Color(0xFF00F2FE)),
+                      onPressed: () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute(builder: (_) => const CloudRemoteScreen()),
+                        );
+                      },
+                    ),
                     GestureDetector(
                       onTap: () => _showSwitchDevicesDialog(context),
                       child: Padding(

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../providers/app_state.dart';
+import 'cloud_remote_screen.dart';
 
 class LoginScreen extends ConsumerStatefulWidget {
   const LoginScreen({super.key});
@@ -555,10 +556,29 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                                       ),
                               ),
                             ),
+                            const SizedBox(height: 12),
+                            OutlinedButton.icon(
+                              onPressed: () {
+                                Navigator.of(context).push(
+                                  MaterialPageRoute(builder: (_) => const CloudRemoteScreen()),
+                                );
+                              },
+                              style: OutlinedButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(vertical: 13),
+                                side: BorderSide(color: const Color(0xFF00F2FE).withOpacity(0.55)),
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                                foregroundColor: const Color(0xFF00F2FE),
+                              ),
+                              icon: const Icon(Icons.cloud_outlined),
+                              label: Text(
+                                'التحكم عن بُعد عبر السحابة (Cloud MQTT)',
+                                style: GoogleFonts.cairo(fontWeight: FontWeight.bold, fontSize: 14),
+                              ),
+                            ),
                             const SizedBox(height: 16),
                             Center(
                               child: Text(
-                                'Vivo Smart v1.0.11',
+                                'Vivo Smart v1.0.15',
                                 style: GoogleFonts.cairo(
                                   color: Colors.white38,
                                   fontSize: 12,
