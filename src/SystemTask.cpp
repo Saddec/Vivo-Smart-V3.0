@@ -12,6 +12,7 @@
 #include "DDNSManager.h"
 #include "EventLogger.h"
 #include "PresenceManager.h"
+#include "CloudMqttManager.h"
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <esp_wifi.h>
@@ -744,6 +745,32 @@ void checkPrayerTimes() {
     bool calOnly = CSVManager::isCalendarOnly();
     bool csvEnabledAndAvail = (!calOnly && CSVManager::isEnabled() && CSVManager::isAvailable());
 
+    // Reset daily Adhan/Iqama flags ONLY when the calendar date changes (covers all modes:
+    // manual, calendar-only, CSV, and online/fallback) so hourly refreshes or NTP syncs never
+    // drop a pending Iqama or re-trigger an already played Adhan.
+    static int lastPrayerDayKey = -1;
+    struct tm t_day;
+    localtime_r(&now, &t_day);
+    int currentDayKey = (t_day.tm_year + 1900) * 1000 + t_day.tm_yday;
+    if (isSystemTimeValid() && currentDayKey != lastPrayerDayKey) {
+        bool isNewDayTransition = (lastPrayerDayKey != -1);
+        lastPrayerDayKey = currentDayKey;
+        for (int i = 0; i < 5; i++) {
+            adhanPlayed[i] = false;
+            iqamaPlayed[i] = false;
+        }
+        if (isNewDayTransition) {
+            lockPrayerData();
+            todayPrayer.valid = false;
+            lastPrayerCalc = 0;
+            lastCalendarLoad = 0;
+            lastCSVLoad = 0;
+            unlockPrayerData();
+            LOG_PR("PRAYER", "New day detected (%04d-%02d-%02d): reset daily Adhan/Iqama flags",
+                   t_day.tm_year + 1900, t_day.tm_mon + 1, t_day.tm_mday);
+        }
+    }
+
     lockPrayerData();
     if (loadManualPrayerTimes(todayPrayer)) {
         // already filled
@@ -777,7 +804,10 @@ void checkPrayerTimes() {
         }
     }
     else {
-        if (!todayPrayer.valid || now - lastPrayerCalc > 3600) {
+        // If we already have valid timings for today and audio (e.g. Adhan) is playing,
+        // defer the hourly refresh until audio finishes so we don't hit SD/HTTP mid-playback.
+        bool needPrayerRefresh = !todayPrayer.valid || ((now - lastPrayerCalc > 3600) && audioManager.getState() == AUDIO_IDLE);
+        if (needPrayerRefresh) {
             unlockPrayerData();
             String country, city;
             Preferences prefs;
@@ -802,7 +832,11 @@ void checkPrayerTimes() {
                     lockPrayerData();
                     applyDailyData(csv);
                     Serial.println("[Prayer] System task using SD calendar fallback");
-                    LOG_PR("PRAYER", "Online timing failed. Using SD calendar fallback data");
+                    if (allowOnlineFetch) {
+                        LOG_PR("PRAYER", "Online timing failed. Using SD calendar fallback data");
+                    } else {
+                        LOG_PR("PRAYER", "Using SD calendar fallback data (online fetch deferred)");
+                    }
                 } else {
                     PrayerTimesResult localCalc = PrayerTimesEngine::calculate(now, currentPrayerConfig);
                     PrayerTimesEngine::applyDailyOffsets(localCalc, now);
@@ -819,7 +853,6 @@ void checkPrayerTimes() {
                 }
             }
             lastPrayerCalc = now;
-            for (int i=0; i<5; i++) { adhanPlayed[i]=false; iqamaPlayed[i]=false; }
             if (todayHijri.length() == 0) todayHijri = PrayerTimesEngine::gregorianToHijri(now);
         }
     }
@@ -868,9 +901,16 @@ void checkPrayerTimes() {
     }
 
     for (int i=0; i<5; i++) {
+        if (prayers[i].length() < 5) continue;
         int hh = prayers[i].substring(0, 2).toInt();
         int mm = prayers[i].substring(3, 5).toInt();
         int prayerMin = hh * 60 + mm;
+        // Re-arm a completed prayer if the user manually moved the clock backward
+        // or shifted that prayer time into the future on the same day (never while Iqama is pending).
+        if (adhanPlayed[i] && iqamaPlayed[i] && curMin < prayerMin) {
+            adhanPlayed[i] = false;
+            iqamaPlayed[i] = false;
+        }
         if (curMin >= prayerMin && curMin < prayerMin + 2 && !adhanPlayed[i]) {
             adhanPlayed[i] = true;
             adhanStartTime = millis();
@@ -976,6 +1016,7 @@ void systemTask(void *pvParameters) {
     maghribManager.begin();
     scheduler.begin();
     ddnsManager.begin();
+    cloudMqttManager.begin();
     initGPIO();
     loadGpioSchedules();
     initPresenceManager();
@@ -998,6 +1039,7 @@ void systemTask(void *pvParameters) {
         checkEidSchedule();
         updatePresenceManager();
         ddnsManager.loop();
+        cloudMqttManager.loop();
         if (!startupAlertQueued && millis() - systemReadyAtMs >= startupAlertDelayMs) {
             startupAlertQueued = true;
             playStartupAlert();

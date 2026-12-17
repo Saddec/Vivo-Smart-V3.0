@@ -829,6 +829,49 @@ function loadDDNS() {
     }
   });
   loadTelegramConfig();
+  loadCloudConfig();
+}
+
+function loadCloudConfig() {
+  apiGet('/api/cloud/config', {}).then((data) => {
+    if ($('cloudToggle')) {
+      $('cloudToggle').checked = !!data.enabled;
+      toggleCloudFields();
+    }
+    if ($('cloudHost')) $('cloudHost').value = data.host || '';
+    if ($('cloudPort')) $('cloudPort').value = data.port || 8883;
+    if ($('cloudWsPort')) $('cloudWsPort').value = data.wsPort || 8884;
+    if ($('cloudUser')) $('cloudUser').value = data.user || '';
+    if ($('cloudPass')) $('cloudPass').value = data.hasPass ? '********' : '';
+    if ($('cloudDeviceId')) $('cloudDeviceId').value = data.deviceId || '';
+    if ($('cloudUseTls')) $('cloudUseTls').checked = (data.useTls !== false);
+    if ($('cloudTopicLabel')) $('cloudTopicLabel').textContent = data.topicPrefix ? ('Topic: ' + data.topicPrefix) : '';
+    if ($('cloudStatusBadge')) {
+      const st = data.status || (data.enabled ? 'مفعل' : 'غير مفعل');
+      $('cloudStatusBadge').textContent = st;
+      $('cloudStatusBadge').style.background = data.connected ? '#28a745' : (st.includes('❌') ? '#dc3545' : (data.enabled ? '#3498db' : '#6c757d'));
+    }
+  }).catch(() => {});
+}
+
+function toggleCloudFields() {
+  if ($('cloudFields')) $('cloudFields').style.display = $('cloudToggle')?.checked ? 'block' : 'none';
+}
+
+function saveCloudConfig() {
+  const enabled = $('cloudToggle')?.checked ? '1' : '0';
+  const host = ($('cloudHost')?.value || '').trim().replace(/^mqtts?:\/\//i, '').replace(/\/.*$/, '');
+  const port = ($('cloudPort')?.value || '8883').trim();
+  const wsPort = ($('cloudWsPort')?.value || '8884').trim();
+  const user = ($('cloudUser')?.value || '').trim();
+  const pass = $('cloudPass')?.value || '';
+  const deviceId = ($('cloudDeviceId')?.value || '').trim();
+  const useTls = $('cloudUseTls')?.checked ? '1' : '0';
+  apiPost('/api/cloud/save', { enabled, host, port, wsPort, user, pass, deviceId, useTls }).then(() => {
+    toast('تم حفظ إعدادات السحابة وجاري الاتصال...');
+    setTimeout(loadCloudConfig, 3000);
+    setTimeout(loadCloudConfig, 6500);
+  });
 }
 
 function toggleDDNS(userTriggered = false) {

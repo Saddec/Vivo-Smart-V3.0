@@ -1,0 +1,675 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Vivo Smart Cloud — التحكم عن بُعد</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js" onerror="var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/mqtt/dist/mqtt.min.js';document.head.appendChild(s);"></script>
+  <style>
+    :root {
+      --bg: #0f1021;
+      --card: rgba(255, 255, 255, 0.06);
+      --border: rgba(255, 255, 255, 0.12);
+      --primary: #3498db;
+      --accent: #9b59b6;
+      --ok: #2ecc71;
+      --warn: #f39c12;
+      --danger: #e74c3c;
+      --text: #f3f5ff;
+      --muted: #a6aec8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Cairo', system-ui, -apple-system, sans-serif;
+      background: radial-gradient(circle at top right, #261646, #0f1021 55%, #091326);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 16px;
+    }
+    .container { max-width: 1080px; margin: 0 auto; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px;
+      backdrop-filter: blur(12px);
+      margin-bottom: 16px;
+    }
+    h1, h2, h3 { font-weight: 700; }
+    .header {
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-icon {
+      width: 44px; height: 44px; border-radius: 12px;
+      background: linear-gradient(135deg, var(--primary), var(--accent));
+      display: grid; place-items: center; font-size: 22px; font-weight: 800;
+    }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 5px 12px; border-radius: 999px; font-size: 0.85rem; font-weight: 700;
+      background: #444;
+    }
+    .badge.ok { background: rgba(46, 204, 113, 0.22); color: #52f398; border: 1px solid rgba(46, 204, 113, 0.4); }
+    .badge.off { background: rgba(231, 76, 60, 0.22); color: #ff8073; border: 1px solid rgba(231, 76, 60, 0.4); }
+    .badge.warn { background: rgba(243, 156, 18, 0.22); color: #ffcb6b; border: 1px solid rgba(243, 156, 18, 0.4); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+    label { display: block; font-size: 0.88rem; color: var(--muted); margin: 10px 0 4px; }
+    input, select {
+      width: 100%; padding: 10px 12px; border-radius: 10px;
+      border: 1px solid var(--border); background: rgba(0,0,0,0.32); color: var(--text);
+      font-family: inherit; font-size: 0.95rem;
+    }
+    input:focus, select:focus { outline: none; border-color: var(--primary); }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 10px 16px; border: none; border-radius: 10px; cursor: pointer;
+      font-family: inherit; font-weight: 700; font-size: 0.92rem; color: #fff;
+      background: linear-gradient(135deg, var(--primary), var(--accent));
+      transition: transform .12s, opacity .15s;
+    }
+    .btn:hover { opacity: 0.92; }
+    .btn:active { transform: scale(0.98); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-sm { padding: 7px 12px; font-size: 0.84rem; border-radius: 8px; }
+    .btn-ok { background: linear-gradient(135deg, #27ae60, #2ecc71); }
+    .btn-danger { background: linear-gradient(135deg, #c0392b, #e74c3c); }
+    .btn-ghost { background: rgba(255,255,255,0.1); }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .between { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin-top: 12px; }
+    .stat { background: rgba(0,0,0,0.25); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; }
+    .stat .k { font-size: 0.78rem; color: var(--muted); }
+    .stat .v { font-size: 1.05rem; font-weight: 700; margin-top: 2px; }
+    .prayer-row {
+      display: flex; justify-content: space-between; padding: 8px 10px; border-radius: 8px;
+      background: rgba(255,255,255,0.03); margin-bottom: 6px;
+    }
+    .gpio-item, .pres-item, .file-item {
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      padding: 10px 12px; border-radius: 10px; background: rgba(0,0,0,0.24);
+      border: 1px solid var(--border); margin-bottom: 8px;
+    }
+    .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+    .tab-btn {
+      padding: 8px 14px; border-radius: 10px; border: 1px solid var(--border);
+      background: rgba(255,255,255,0.05); color: var(--muted); cursor: pointer; font-family: inherit; font-weight: 700;
+    }
+    .tab-btn.active { background: linear-gradient(135deg, var(--primary), var(--accent)); color: #fff; border-color: transparent; }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+    .log-box {
+      max-height: 420px; overflow-y: auto; font-family: monospace; font-size: 0.82rem;
+      background: rgba(0,0,0,0.4); border-radius: 10px; padding: 10px; direction: ltr; text-align: left;
+    }
+    .log-line { padding: 5px 6px; border-bottom: 1px solid rgba(255,255,255,0.06); word-break: break-word; }
+    .lvl-ERROR, .lvl-CRITICAL { color: #ff6b6b; }
+    .lvl-WARNING { color: #feca57; }
+    .lvl-PRAYER { color: #54a0ff; }
+    .lvl-AUDIO { color: #1dd1a1; }
+    .lvl-WIFI { color: #c8d6e5; }
+    #toast {
+      position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+      background: #1d243b; color: #fff; border: 1px solid var(--primary);
+      padding: 10px 20px; border-radius: 999px; font-weight: 700;
+      display: none; z-index: 999; box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+    }
+    .hidden { display: none !important; }
+    .login-wrap { max-width: 460px; margin: 30px auto; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <!-- Login View -->
+    <div id="loginView" class="login-wrap card">
+      <div class="brand" style="margin-bottom: 14px;">
+        <div class="brand-icon">🕌</div>
+        <div>
+          <h2 style="font-size:1.3rem;">Vivo Smart Cloud</h2>
+          <div style="font-size:0.85rem; color:var(--muted);">تحكم ومتابعة جهازك من أي مكان في العالم (MQTT WSS)</div>
+        </div>
+      </div>
+
+      <label>عنوان خادم السحابة (HiveMQ Cluster Host)</label>
+      <input id="inHost" dir="ltr" placeholder="xxxx.s1.eu.hivemq.cloud">
+
+      <div class="row">
+        <div style="flex:1; min-width:120px;">
+          <label>منفذ المتصفح (WSS Port)</label>
+          <input id="inPort" type="number" dir="ltr" value="8884">
+        </div>
+        <div style="flex:1; min-width:140px;">
+          <label>معرّف الجهاز (Device ID)</label>
+          <input id="inDeviceId" dir="ltr" placeholder="vivosmart-e05c">
+        </div>
+      </div>
+
+      <label>اسم مستخدم السحابة (MQTT Username)</label>
+      <input id="inUser" dir="ltr" placeholder="vivo_user">
+
+      <label>كلمة مرور السحابة (MQTT Password)</label>
+      <input id="inPass" type="password" dir="ltr" placeholder="••••••••">
+
+      <label>كلمة مرور جهاز Vivo Smart (نفس كلمة مرور الدخول للجهاز)</label>
+      <input id="inDevPass" type="password" dir="ltr" placeholder="admin">
+
+      <div id="loginErr" style="color:#ff7675; font-size:0.88rem; margin-top:10px; display:none;"></div>
+
+      <button id="btnConnect" class="btn" style="width:100%; margin-top:16px;" onclick="connectCloud()">
+        ☁️ اتصال بالجهاز عن بُعد
+      </button>
+    </div>
+
+    <!-- Dashboard View -->
+    <div id="dashView" class="hidden">
+      <div class="card header">
+        <div class="brand">
+          <div class="brand-icon">🕌</div>
+          <div>
+            <h2 style="font-size:1.25rem;">Vivo Smart Cloud</h2>
+            <div style="font-size:0.83rem; color:var(--muted);" id="hdrSubtitle">--</div>
+          </div>
+        </div>
+        <div class="row">
+          <span id="brokerBadge" class="badge warn">جاري الاتصال...</span>
+          <span id="devBadge" class="badge off">الجهاز غير متصل</span>
+          <button class="btn btn-sm btn-ghost" onclick="sendCmd('refresh')">🔄 تحديث</button>
+          <button class="btn btn-sm btn-danger" onclick="disconnectCloud()">خروج</button>
+        </div>
+      </div>
+
+      <!-- Quick stats -->
+      <div class="card">
+        <div class="between">
+          <div>
+            <div style="font-size:2rem; font-weight:800; line-height:1.1;" id="stClock">--:--</div>
+            <div style="font-size:0.9rem; color:var(--muted);" id="stDates">-- | --</div>
+          </div>
+          <div class="row">
+            <span id="stNextPrayer" class="badge ok">القادمة: --</span>
+          </div>
+        </div>
+        <div class="stat-grid">
+          <div class="stat"><div class="k">الشبكة المحلية</div><div class="v" id="stNet">--</div></div>
+          <div class="stat"><div class="k">مدة التشغيل</div><div class="v" id="stUptime">--</div></div>
+          <div class="stat"><div class="k">الذاكرة الحرة</div><div class="v" id="stHeap">--</div></div>
+          <div class="stat"><div class="k">بطاقة SD</div><div class="v" id="stSd">--</div></div>
+        </div>
+      </div>
+
+      <!-- Navigation Tabs -->
+      <div class="tabs">
+        <button class="tab-btn active" onclick="openTab('home', this)">🏠 الرئيسية والتحكم</button>
+        <button class="tab-btn" onclick="openTab('media', this); loadMediaLists();">🎵 الصوتيات والراديو</button>
+        <button class="tab-btn" onclick="openTab('logs', this); fetchLogs();">📜 السجل المباشر</button>
+      </div>
+
+      <!-- Tab: Home -->
+      <div id="tab-home" class="tab-pane active">
+        <div class="grid">
+          <!-- Audio Player -->
+          <div class="card">
+            <h3>🔊 المشغل والتحكم بالصوت</h3>
+            <div style="margin:12px 0; padding:12px; border-radius:10px; background:rgba(0,0,0,0.28);">
+              <div style="font-size:0.82rem; color:var(--muted);">الحالة الحالية</div>
+              <div id="audioDesc" style="font-size:1.05rem; font-weight:700; margin-top:4px;">متوقف</div>
+              <div id="adhanWarn" style="color:#ffcb6b; font-size:0.82rem; margin-top:4px; display:none;">🔒 حماية الأذان/الإقامة مفعّلة</div>
+            </div>
+            <div class="row" style="margin-bottom:14px;">
+              <button class="btn btn-sm btn-ghost" onclick="sendCmd('audio_pause')">⏸ إيقاف مؤقت</button>
+              <button class="btn btn-sm btn-ok" onclick="sendCmd('audio_resume')">▶️ استئناف</button>
+              <button class="btn btn-sm btn-danger" onclick="sendCmd('audio_stop')">⏹ إيقاف</button>
+            </div>
+            <label>مستوى الصوت: <strong id="volVal">0</strong> / 30</label>
+            <input id="volSlider" type="range" min="0" max="30" value="15" oninput="$('volVal').textContent=this.value" onchange="sendCmd('audio_volume', {volume: Number(this.value)})">
+          </div>
+
+          <!-- Prayer Times -->
+          <div class="card">
+            <div class="between" style="margin-bottom:10px;">
+              <h3>🕌 مواقيت الصلاة</h3>
+              <span id="prSource" style="font-size:0.8rem; color:var(--muted);">--</span>
+            </div>
+            <div id="prayerList"></div>
+          </div>
+
+          <!-- GPIO -->
+          <div class="card">
+            <h3>⚡ التحكم في المخارج والحساسات (GPIO)</h3>
+            <div id="gpioOutList" style="margin-top:10px;"></div>
+            <div id="gpioInSection" style="margin-top:12px; display:none;">
+              <div style="font-size:0.85rem; color:var(--muted); margin-bottom:6px;">الحساسات والمداخل</div>
+              <div id="gpioInList"></div>
+            </div>
+          </div>
+
+          <!-- Presence & Eid & System -->
+          <div class="card">
+            <h3>📡 التواجد ووضع العيد والنظام</h3>
+            <div id="presenceList" style="margin-top:10px;"></div>
+            <hr style="border-color:var(--border); margin:14px 0;">
+            <div class="between">
+              <div>
+                <strong>🌙 وضع العيد</strong>
+                <div id="eidStateTxt" style="font-size:0.82rem; color:var(--muted);">--</div>
+              </div>
+              <div class="row">
+                <button class="btn btn-sm btn-ghost" onclick="toggleEid()">تبديل</button>
+                <button class="btn btn-sm btn-ok" onclick="sendCmd('eid_takbeer')">🕋 تكبير</button>
+              </div>
+            </div>
+            <hr style="border-color:var(--border); margin:14px 0;">
+            <div class="row">
+              <button class="btn btn-sm btn-ghost" onclick="sendCmd('presence_test')">🔔 تجربة الترحيب</button>
+              <button class="btn btn-sm btn-danger" onclick="confirmReboot()">🔁 إعادة تشغيل الجهاز</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab: Media -->
+      <div id="tab-media" class="tab-pane">
+        <div class="grid">
+          <div class="card">
+            <div class="between" style="margin-bottom:10px;">
+              <h3>📻 الإذاعات المباشرة</h3>
+              <button class="btn btn-sm btn-ghost" onclick="fetchRadios()">تحديث</button>
+            </div>
+            <div id="radiosList" style="max-height:360px; overflow-y:auto;">جاري التحميل...</div>
+          </div>
+          <div class="card">
+            <div class="between" style="margin-bottom:10px;">
+              <h3>📁 ملفات بطاقة SD</h3>
+              <button class="btn btn-sm btn-ghost" onclick="fetchFiles()">تحديث</button>
+            </div>
+            <div id="filesList" style="max-height:360px; overflow-y:auto;">اضغط تحديث لجلب الملفات (عند توقف الصوت)</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab: Logs -->
+      <div id="tab-logs" class="tab-pane">
+        <div class="card">
+          <div class="between" style="margin-bottom:12px;">
+            <h3>📜 سجل أحداث الجهاز المباشر</h3>
+            <div class="row">
+              <select id="logLevelFilter" style="width:auto;" onchange="fetchLogs()">
+                <option value="">الكل</option>
+                <option value="PRAYER">PRAYER</option>
+                <option value="AUDIO">AUDIO</option>
+                <option value="SYSTEM">SYSTEM</option>
+                <option value="WIFI">WIFI</option>
+                <option value="WARNING">WARNING</option>
+                <option value="ERROR">ERROR</option>
+              </select>
+              <button class="btn btn-sm" onclick="fetchLogs()">🔄 تحديث السجل</button>
+            </div>
+          </div>
+          <div id="logsBox" class="log-box">جاري جلب السجل...</div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div id="toast"></div>
+
+  <script>
+    const $ = id => document.getElementById(id);
+    const STORAGE_KEY = 'vivosmart_cloud_cfg_v1';
+    let client = null;
+    let cfg = null;
+    let lastState = null;
+    let pendingReqs = new Map();
+    let mediaLoaded = false;
+
+    function toast(msg) {
+      const t = $('toast');
+      t.textContent = msg;
+      t.style.display = 'block';
+      clearTimeout(toast._tm);
+      toast._tm = setTimeout(() => t.style.display = 'none', 3200);
+    }
+
+    function openTab(name, btn) {
+      document.querySelectorAll('.tab-pane').forEach(el => el.classList.remove('active'));
+      document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
+      $('tab-' + name).classList.add('active');
+      if (btn) btn.classList.add('active');
+    }
+
+    function formatUptime(sec) {
+      if (!sec && sec !== 0) return '--';
+      const d = Math.floor(sec / 86400);
+      const h = Math.floor((sec % 86400) / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      return (d > 0 ? d + 'ي ' : '') + h + 'س ' + m + 'د';
+    }
+
+    function saveLocalCfg(c) {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(c));
+    }
+
+    function loadLocalCfg() {
+      try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null'); } catch { return null; }
+    }
+
+    function connectCloud(autoCfg) {
+      const errBox = $('loginErr');
+      errBox.style.display = 'none';
+      if (typeof mqtt === 'undefined') {
+        errBox.textContent = 'تعذر تحميل مكتبة MQTT — تحقق من اتصال الإنترنت وأعد تحميل الصفحة.';
+        errBox.style.display = 'block';
+        return;
+      }
+
+      const c = autoCfg || {
+        host: $('inHost').value.trim().replace(/^(wss?|mqtts?):\/\//i, '').replace(/\/.*$/, ''),
+        port: Number($('inPort').value || 8884),
+        user: $('inUser').value.trim(),
+        pass: $('inPass').value,
+        deviceId: $('inDeviceId').value.trim().toLowerCase(),
+        devPass: $('inDevPass').value || 'admin',
+      };
+
+      if (!c.host || !c.deviceId) {
+        errBox.textContent = 'يرجى إدخال عنوان الخادم ومعرّف الجهاز.';
+        errBox.style.display = 'block';
+        return;
+      }
+
+      cfg = c;
+      $('btnConnect').disabled = true;
+      $('btnConnect').textContent = 'جاري الاتصال بالسحابة...';
+
+      const url = `wss://${c.host}:${c.port}/mqtt`;
+      const prefix = `vivosmart/${c.deviceId}`;
+      const clientId = 'vivo-web-' + Math.random().toString(16).slice(2, 10);
+
+      try {
+        if (client) { client.end(true); client = null; }
+        client = mqtt.connect(url, {
+          clientId,
+          username: c.user,
+          password: c.pass,
+          clean: true,
+          connectTimeout: 10000,
+          reconnectPeriod: 5000,
+        });
+      } catch (e) {
+        $('btnConnect').disabled = false;
+        $('btnConnect').textContent = '☁️ اتصال بالجهاز عن بُعد';
+        errBox.textContent = 'خطأ في الإعدادات: ' + e.message;
+        errBox.style.display = 'block';
+        return;
+      }
+
+      let authedOnce = false;
+      client.on('connect', () => {
+        $('brokerBadge').className = 'badge ok';
+        $('brokerBadge').textContent = 'السحابة متصلة ☁️';
+        client.subscribe([`${prefix}/availability`, `${prefix}/state`, `${prefix}/resp`], { qos: 1 });
+
+        if (!authedOnce) {
+          sendCmd('auth', {}, 7000).then((res) => {
+            authedOnce = true;
+            saveLocalCfg(cfg);
+            $('loginView').classList.add('hidden');
+            $('dashView').classList.remove('hidden');
+            $('hdrSubtitle').textContent = `${cfg.host} • ${cfg.deviceId}`;
+            if (res.state) renderState(res.state);
+            toast('تم الاتصال بالجهاز بنجاح ✅');
+          }).catch((e) => {
+            if (e.message === 'invalid_password') {
+              errBox.textContent = 'كلمة مرور جهاز Vivo Smart غير صحيحة.';
+              errBox.style.display = 'block';
+              disconnectCloud(true);
+            } else {
+              // Broker connected, device might currently be offline — still open dashboard to show retained state/availability
+              authedOnce = true;
+              saveLocalCfg(cfg);
+              $('loginView').classList.add('hidden');
+              $('dashView').classList.remove('hidden');
+              $('hdrSubtitle').textContent = `${cfg.host} • ${cfg.deviceId}`;
+              toast('تم الاتصال بالسحابة (بانتظار رد الجهاز...)');
+            }
+          });
+        }
+      });
+
+      client.on('error', (err) => {
+        $('brokerBadge').className = 'badge off';
+        $('brokerBadge').textContent = 'خطأ في الاتصال';
+        if (!authedOnce) {
+          $('btnConnect').disabled = false;
+          $('btnConnect').textContent = '☁️ اتصال بالجهاز عن بُعد';
+          errBox.textContent = 'تعذر الاتصال بخادم MQTT: ' + (err.message || err);
+          errBox.style.display = 'block';
+          client.end(true);
+        }
+      });
+
+      client.on('offline', () => {
+        $('brokerBadge').className = 'badge warn';
+        $('brokerBadge').textContent = 'إعادة الاتصال...';
+      });
+
+      client.on('message', (topic, message) => {
+        const txt = message.toString();
+        if (topic === `${prefix}/availability`) {
+          const on = (txt.trim() === 'online');
+          $('devBadge').className = on ? 'badge ok' : 'badge off';
+          $('devBadge').textContent = on ? 'الجهاز متصل 🟢' : 'الجهاز غير متصل 🔴';
+        } else if (topic === `${prefix}/state`) {
+          try {
+            const st = JSON.parse(txt);
+            renderState(st);
+          } catch {}
+        } else if (topic === `${prefix}/resp`) {
+          try {
+            const resp = JSON.parse(txt);
+            const p = pendingReqs.get(resp.id);
+            if (p) {
+              clearTimeout(p.tm);
+              pendingReqs.delete(resp.id);
+              if (resp.ok) p.resolve(resp);
+              else p.reject(new Error(resp.error || 'failed'));
+            }
+          } catch {}
+        }
+      });
+    }
+
+    function disconnectCloud(keepLoginErr) {
+      if (client) { client.end(true); client = null; }
+      pendingReqs.forEach(p => clearTimeout(p.tm));
+      pendingReqs.clear();
+      if (!keepLoginErr) {
+        localStorage.removeItem(STORAGE_KEY);
+      }
+      $('dashView').classList.add('hidden');
+      $('loginView').classList.remove('hidden');
+      $('btnConnect').disabled = false;
+      $('btnConnect').textContent = '☁️ اتصال بالجهاز عن بُعد';
+    }
+
+    function sendCmd(action, extra = {}, timeoutMs = 8000) {
+      return new Promise((resolve, reject) => {
+        if (!client || !client.connected || !cfg) {
+          toast('غير متصل بالسحابة');
+          return reject(new Error('not_connected'));
+        }
+        const id = 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+        const payload = Object.assign({ id, action, pass: cfg.devPass }, extra);
+        const tm = setTimeout(() => {
+          pendingReqs.delete(id);
+          reject(new Error('timeout'));
+        }, timeoutMs);
+        pendingReqs.set(id, { resolve, reject, tm });
+        client.publish(`vivosmart/${cfg.deviceId}/cmd`, JSON.stringify(payload), { qos: 1 });
+      }).then((res) => {
+        if (!['auth', 'get_logs', 'get_files', 'get_radios'].includes(action)) {
+          toast('تم تنفيذ الأمر ✅');
+        }
+        return res;
+      }).catch((e) => {
+        if (action !== 'auth') {
+          const map = {
+            adhan_playing: 'لا يمكن مقاطعة الأذان أو الإقامة 🔒',
+            invalid_password: 'كلمة مرور الجهاز غير صحيحة ❌',
+            audio_playing: 'أوقف الصوت أولاً لقراءة قائمة ملفات SD',
+            timeout: 'انتهت مهلة انتظار رد الجهاز',
+          };
+          toast(map[e.message] || ('خطأ: ' + e.message));
+        }
+        throw e;
+      });
+    }
+
+    function renderState(s) {
+      lastState = s;
+      $('stClock').textContent = s.time || '--:--';
+      $('stDates').textContent = `${s.greg || '--'}  •  هجري ${s.hijri || '--'}`;
+      $('stNet').textContent = `${s.ssid || '--'} (${s.ip || '--'})`;
+      $('stUptime').textContent = formatUptime(s.uptime);
+      $('stHeap').textContent = s.freeHeap ? (Math.round(s.freeHeap / 1024) + ' KB') : '--';
+      $('stSd').textContent = s.sd && s.sd.connected ? `${s.sd.usedMB} / ${s.sd.totalMB} MB` : 'غير متصلة';
+
+      $('audioDesc').textContent = s.playing ? (s.status_text || s.file || 'قيد التشغيل') : 'متوقف';
+      $('adhanWarn').style.display = s.adhan ? 'block' : 'none';
+      $('volVal').textContent = s.volume ?? 0;
+      $('volSlider').value = s.volume ?? 0;
+
+      // Prayers
+      if (s.prayers) {
+        $('stNextPrayer').textContent = 'القادمة: ' + (s.prayers.next || '--');
+        $('prSource').textContent = 'المصدر: ' + (s.prayers.source || '--');
+        const rows = [
+          ['الفجر', s.prayers.fajr], ['الشروق', s.prayers.sunrise],
+          ['الظهر', s.prayers.dhuhr], ['العصر', s.prayers.asr],
+          ['المغرب', s.prayers.maghrib], ['العشاء', s.prayers.isha]
+        ];
+        $('prayerList').innerHTML = rows.map(([n, t]) =>
+          `<div class="prayer-row"><span>${n}</span><strong>${t || '--:--'}</strong></div>`
+        ).join('');
+      }
+
+      // GPIO outputs
+      if (Array.isArray(s.gpio)) {
+        $('gpioOutList').innerHTML = s.gpio.map(g => {
+          const title = g.label ? `${g.label} (Pin ${g.pin})` : `مخرج Pin ${g.pin}`;
+          const cls = g.state ? 'btn-ok' : 'btn-ghost';
+          const lbl = g.state ? 'شغّال 🟢' : 'متوقف ⚪';
+          return `<div class="gpio-item">
+            <div><strong>${title}</strong><div style="font-size:0.78rem;color:var(--muted);">${g.scheduleActive ? 'جدول نشط' : (g.mode || '')}</div></div>
+            <button class="btn btn-sm ${cls}" onclick="sendCmd('gpio_toggle',{pin:${g.pin}})">${lbl}</button>
+          </div>`;
+        }).join('');
+      }
+
+      // GPIO inputs
+      if (Array.isArray(s.inputs) && s.inputs.length > 0) {
+        $('gpioInSection').style.display = 'block';
+        $('gpioInList').innerHTML = s.inputs.map(inp => `
+          <div class="gpio-item">
+            <div><strong>${inp.name || ('مدخل Pin ' + inp.pin)}</strong>
+              <div style="font-size:0.78rem;color:var(--muted);">الحالة: ${inp.active ? 'نشط 🔴' : 'هادئ 🟢'}</div>
+            </div>
+            <button class="btn btn-sm btn-ghost" onclick="sendCmd('gpio_input_trigger',{pin:${inp.pin}})">تشغيل تجريبي</button>
+          </div>`).join('');
+      } else {
+        $('gpioInSection').style.display = 'none';
+      }
+
+      // Presence
+      if (s.presence && Array.isArray(s.presence.devices)) {
+        $('presenceList').innerHTML = s.presence.devices.map(d => {
+          const isPres = d.state === 'present';
+          return `<div class="pres-item">
+            <div><strong>${d.name}</strong><div style="font-size:0.78rem;color:var(--muted);">${d.lastIp || ''}</div></div>
+            <span class="badge ${isPres ? 'ok' : 'off'}">${isPres ? 'متواجد 🏠' : 'غائب'}</span>
+          </div>`;
+        }).join('') || '<div style="color:var(--muted);font-size:0.86rem;">لا توجد أجهزة مسجّلة</div>';
+      }
+
+      // Eid
+      $('eidStateTxt').textContent = s.eidMode ? 'مفعّل حاليًا 🟢' : 'غير مفعّل ⚪';
+    }
+
+    function toggleEid() {
+      const next = !(lastState && lastState.eidMode);
+      sendCmd('eid_mode', { enabled: next });
+    }
+
+    function confirmReboot() {
+      if (confirm('هل تريد إعادة تشغيل جهاز Vivo Smart الآن؟')) {
+        sendCmd('reboot');
+      }
+    }
+
+    function loadMediaLists() {
+      if (!mediaLoaded) {
+        mediaLoaded = true;
+        fetchRadios();
+      }
+    }
+
+    function fetchRadios() {
+      $('radiosList').textContent = 'جاري جلب الإذاعات...';
+      sendCmd('get_radios', {}, 10000).then(res => {
+        const list = res.radios || [];
+        if (!list.length) { $('radiosList').textContent = 'لا توجد إذاعات محفوظة.'; return; }
+        $('radiosList').innerHTML = list.map(r => {
+          const name = (r.name || r.title || 'إذاعة').replace(/'/g, '');
+          const url = (r.url || '').replace(/'/g, '');
+          return `<div class="file-item">
+            <span style="font-size:0.9rem;">${name}</span>
+            <button class="btn btn-sm btn-ok" onclick="sendCmd('audio_play',{file:'${url}',desc:'بث مباشر: ${name}'})">▶️</button>
+          </div>`;
+        }).join('');
+      }).catch(() => { $('radiosList').textContent = 'تعذر جلب الإذاعات.'; });
+    }
+
+    function fetchFiles() {
+      $('filesList').textContent = 'جاري قراءة ملفات SD...';
+      sendCmd('get_files', {}, 12000).then(res => {
+        const list = res.files || [];
+        if (!list.length) { $('filesList').textContent = 'لا توجد ملفات صوتية.'; return; }
+        $('filesList').innerHTML = list.map(f => {
+          const safe = f.replace(/\\/g, '/').replace(/'/g, "\\'");
+          return `<div class="file-item">
+            <span style="font-size:0.86rem; word-break:break-word;">${f}</span>
+            <button class="btn btn-sm btn-ok" onclick="sendCmd('audio_play',{file:'${safe}'})">▶️</button>
+          </div>`;
+        }).join('');
+      }).catch(() => { $('filesList').textContent = 'تعذر جلب الملفات (تأكد أن الصوت متوقف).'; });
+    }
+
+    function fetchLogs() {
+      $('logsBox').textContent = 'جاري جلب أحدث السجلات...';
+      const level = $('logLevelFilter').value;
+      sendCmd('get_logs', { limit: 35, level }, 10000).then(res => {
+        const logs = res.logs || [];
+        if (!logs.length) { $('logsBox').textContent = 'لا توجد سجلات مطابقة.'; return; }
+        $('logsBox').innerHTML = logs.slice().reverse().map(l =>
+          `<div class="log-line lvl-${l.level}">[${l.timestamp}] [${l.level}/${l.category}] ${l.message} (heap:${l.freeHeap})</div>`
+        ).join('');
+      }).catch(() => { $('logsBox').textContent = 'تعذر جلب السجل.'; });
+    }
+
+    // Auto-fill / Auto-connect from saved credentials
+    window.addEventListener('DOMContentLoaded', () => {
+      const saved = loadLocalCfg();
+      if (saved) {
+        $('inHost').value = saved.host || '';
+        $('inPort').value = saved.port || 8884;
+        $('inUser').value = saved.user || '';
+        $('inPass').value = saved.pass || '';
+        $('inDeviceId').value = saved.deviceId || '';
+        $('inDevPass').value = saved.devPass || '';
+        connectCloud(saved);
+      }
+    });
+  </script>
+</body>
+</html>

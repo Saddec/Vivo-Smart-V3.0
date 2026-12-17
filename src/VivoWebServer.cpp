@@ -11,6 +11,7 @@
 #include "DDNSManager.h"
 #include "EventLogger.h"
 #include "PresenceManager.h"
+#include "CloudMqttManager.h"
 #include <SD.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
@@ -2745,6 +2746,58 @@ void startWebServer() {
         }
         prefs.end();
         ddnsManager.reloadTelegramConfig();
+        sendOk(request);
+    });
+
+    server.on("/api/cloud/config", HTTP_GET, [](AsyncWebServerRequest *request) {
+        request->send(200, "application/json", cloudMqttManager.getStatusJson());
+    });
+
+    server.on("/api/cloud/save", HTTP_POST, [](AsyncWebServerRequest *request) {
+        if (!requireSession(request)) return;
+        Preferences prefs;
+        prefs.begin("cloud_mqtt", false);
+        bool enabled = postBool(request, "enabled");
+        prefs.putBool("enabled", enabled);
+        if (request->hasParam("useTls", true) || request->hasParam("useTls")) {
+            prefs.putBool("useTls", postBool(request, "useTls", true));
+        }
+        String host = postValue(request, "host", "");
+        String user = postValue(request, "user", "");
+        String pass = postValue(request, "pass", "");
+        String deviceId = postValue(request, "deviceId", "");
+        int port = postValue(request, "port", "8883").toInt();
+        int wsPort = postValue(request, "wsPort", "8884").toInt();
+        host.trim();
+        user.trim();
+        pass.trim();
+        deviceId.trim();
+        if (request->hasParam("host", true) || request->hasParam("host")) {
+            prefs.putString("host", host);
+        }
+        if (port > 0 && port <= 65535) {
+            prefs.putUShort("port", (uint16_t)port);
+        }
+        if (wsPort > 0 && wsPort <= 65535) {
+            prefs.putUShort("wsPort", (uint16_t)wsPort);
+        }
+        if (request->hasParam("user", true) || request->hasParam("user")) {
+            prefs.putString("user", user);
+        }
+        if (pass.length() > 0 && pass != "********") {
+            prefs.putString("pass", pass);
+        }
+        if (request->hasParam("deviceId", true) || request->hasParam("deviceId")) {
+            prefs.putString("deviceId", deviceId);
+        }
+        prefs.end();
+        cloudMqttManager.reloadConfig();
+        sendOk(request);
+    });
+
+    server.on("/api/cloud/reconnect", HTTP_POST, [](AsyncWebServerRequest *request) {
+        if (!requireSession(request)) return;
+        cloudMqttManager.reloadConfig();
         sendOk(request);
     });
 

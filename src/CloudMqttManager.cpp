@@ -1,0 +1,795 @@
+#include "CloudMqttManager.h"
+#include "SystemTask.h"
+#include "AudioTask.h"
+#include "GPIOManager.h"
+#include "PresenceManager.h"
+#include "EidMode.h"
+#include "Scheduler.h"
+#include "SDManager.h"
+#include "EventLogger.h"
+#include "PrayerTimesEngine.h"
+
+#include <WiFi.h>
+#include <Preferences.h>
+#include <ArduinoJson.h>
+#include <LittleFS.h>
+#include <SD.h>
+#include <esp_crt_bundle.h>
+
+CloudMqttManager cloudMqttManager;
+
+static const unsigned long STATE_PUBLISH_INTERVAL_MS = 15000;
+static const unsigned long STATE_MIN_PUSH_GAP_MS = 1000;
+static const size_t MAX_CMD_QUEUE_SIZE = 8;
+static const size_t MAX_CMD_PAYLOAD_BYTES = 4096;
+
+String CloudMqttManager::getDefaultDeviceId() {
+    uint64_t mac = ESP.getEfuseMac();
+    uint16_t suffix = (uint16_t)((mac >> 32) & 0xFFFF);
+    char buf[32];
+    snprintf(buf, sizeof(buf), "vivosmart-%04x", suffix);
+    return String(buf);
+}
+
+String CloudMqttManager::sanitizeDeviceId(const String& raw) {
+    String out = "";
+    for (size_t i = 0; i < raw.length() && out.length() < 32; i++) {
+        char c = raw.charAt(i);
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            out += c;
+        } else if (c >= 'A' && c <= 'Z') {
+            out += (char)(c + 32);
+        }
+    }
+    return out;
+}
+
+void CloudMqttManager::begin() {
+    if (_mutex == nullptr) {
+        _mutex = xSemaphoreCreateMutex();
+    }
+    loadConfig();
+}
+
+void CloudMqttManager::loadConfig() {
+    Preferences prefs;
+    prefs.begin("cloud_mqtt", true);
+    _enabled = prefs.getBool("enabled", false);
+    _host = prefs.getString("host", "");
+    _port = prefs.getUShort("port", 8883);
+    _wsPort = prefs.getUShort("wsPort", 8884);
+    _user = prefs.getString("user", "");
+    _pass = prefs.getString("pass", "");
+    _deviceId = sanitizeDeviceId(prefs.getString("deviceId", ""));
+    _useTls = prefs.getBool("useTls", true);
+    prefs.end();
+
+    _host.trim();
+    _user.trim();
+    if (_deviceId.isEmpty()) {
+        _deviceId = getDefaultDeviceId();
+    }
+    if (_port == 0) _port = _useTls ? 8883 : 1883;
+    if (_wsPort == 0) _wsPort = _useTls ? 8884 : 8000;
+
+    _availTopic = "vivosmart/" + _deviceId + "/availability";
+    _stateTopic = "vivosmart/" + _deviceId + "/state";
+    _cmdTopic   = "vivosmart/" + _deviceId + "/cmd";
+    _respTopic  = "vivosmart/" + _deviceId + "/resp";
+
+    if (!_enabled) {
+        _lastStatus = "غير مفعل";
+        _lastError = "";
+    } else if (_host.isEmpty()) {
+        _lastStatus = "يرجى إدخال عنوان الخادم (Host)";
+    } else {
+        _lastStatus = "جاري الاتصال بالسحابة...";
+    }
+}
+
+void CloudMqttManager::reloadConfig() {
+    _reloadRequested = true;
+}
+
+void CloudMqttManager::requestStatePublish() {
+    _stateDirty = true;
+}
+
+void CloudMqttManager::stopClient() {
+    if (_client != nullptr) {
+        if (_connected) {
+            esp_mqtt_client_publish(_client, _availTopic.c_str(), "offline", 0, 1, 1);
+            vTaskDelay(pdMS_TO_TICKS(80));
+        }
+        esp_mqtt_client_stop(_client);
+        esp_mqtt_client_destroy(_client);
+        _client = nullptr;
+    }
+    _connected = false;
+    _justConnected = false;
+    if (_mutex && xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        _cmdQueue.clear();
+        _rxAccum = "";
+        xSemaphoreGive(_mutex);
+    }
+}
+
+void CloudMqttManager::startClient() {
+    if (_client != nullptr || !_enabled || _host.isEmpty()) return;
+
+    _uriBuf = String(_useTls ? "mqtts://" : "mqtt://") + _host + ":" + String(_port);
+    _clientIdBuf = _deviceId + "-esp-" + String((uint32_t)(ESP.getEfuseMac() & 0xFFFF), HEX);
+
+    esp_mqtt_client_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.uri = _uriBuf.c_str();
+    cfg.client_id = _clientIdBuf.c_str();
+    if (_user.length() > 0) cfg.username = _user.c_str();
+    if (_pass.length() > 0) cfg.password = _pass.c_str();
+
+    cfg.lwt_topic = _availTopic.c_str();
+    cfg.lwt_msg = "offline";
+    cfg.lwt_msg_len = 7;
+    cfg.lwt_qos = 1;
+    cfg.lwt_retain = 1;
+
+    cfg.keepalive = 45;
+    cfg.reconnect_timeout_ms = 10000;
+    cfg.network_timeout_ms = 10000;
+    cfg.buffer_size = 4096;
+    cfg.out_buffer_size = 8192;
+    cfg.task_stack = 6144;
+    cfg.task_prio = 3;
+
+    if (_useTls) {
+        cfg.crt_bundle_attach = arduino_esp_crt_bundle_attach;
+    }
+
+    _client = esp_mqtt_client_init(&cfg);
+    if (_client == nullptr) {
+        _lastStatus = "فشل تهيئة عميل السحابة ❌";
+        _lastError = "esp_mqtt_client_init failed";
+        LOG_E("CLOUD", "Failed to initialize Cloud MQTT client");
+        return;
+    }
+
+    esp_mqtt_client_register_event(_client, MQTT_EVENT_ANY, mqttEventHandler, this);
+    esp_err_t err = esp_mqtt_client_start(_client);
+    if (err != ESP_OK) {
+        _lastStatus = "فشل تشغيل عميل السحابة ❌";
+        _lastError = "esp_mqtt_client_start err=" + String((int)err);
+        LOG_E("CLOUD", "Failed to start Cloud MQTT client (err=%d)", (int)err);
+        esp_mqtt_client_destroy(_client);
+        _client = nullptr;
+        return;
+    }
+
+    _lastConnectAttemptMs = millis();
+    _lastStatus = "جاري الاتصال بالسحابة...";
+    LOG_SYS("CLOUD", "Cloud MQTT starting -> %s (deviceId=%s)", _uriBuf.c_str(), _deviceId.c_str());
+}
+
+void CloudMqttManager::mqttEventHandler(void* handler_args, esp_event_base_t base, int32_t event_id, void* event_data) {
+    CloudMqttManager* self = static_cast<CloudMqttManager*>(handler_args);
+    esp_mqtt_event_handle_t event = static_cast<esp_mqtt_event_handle_t>(event_data);
+    if (!self || !event) return;
+
+    switch ((esp_mqtt_event_id_t)event_id) {
+        case MQTT_EVENT_CONNECTED:
+            self->_connected = true;
+            self->_justConnected = true;
+            self->_lastStatus = "متصل بالسحابة ✅";
+            self->_lastError = "";
+            break;
+
+        case MQTT_EVENT_DISCONNECTED:
+            self->_connected = false;
+            if (self->_enabled) {
+                self->_lastStatus = "غير متصل - جاري إعادة المحاولة...";
+            }
+            break;
+
+        case MQTT_EVENT_DATA: {
+            if (event->data == nullptr || event->data_len <= 0) break;
+            if (event->total_data_len > (int)MAX_CMD_PAYLOAD_BYTES) break;
+
+            if (self->_mutex && xSemaphoreTake(self->_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                if (event->current_data_offset == 0) {
+                    self->_rxAccum = "";
+                    self->_rxAccum.reserve(event->total_data_len + 1);
+                }
+                self->_rxAccum.concat(event->data, event->data_len);
+                if (event->current_data_offset + event->data_len >= event->total_data_len) {
+                    if (self->_cmdQueue.size() < MAX_CMD_QUEUE_SIZE) {
+                        self->_cmdQueue.push_back(self->_rxAccum);
+                    }
+                    self->_rxAccum = "";
+                }
+                xSemaphoreGive(self->_mutex);
+            }
+            break;
+        }
+
+        case MQTT_EVENT_ERROR:
+            if (event->error_handle) {
+                if (event->error_handle->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED) {
+                    int rc = (int)event->error_handle->connect_return_code;
+                    if (rc == MQTT_CONNECTION_REFUSE_BAD_USERNAME || rc == MQTT_CONNECTION_REFUSE_NOT_AUTHORIZED) {
+                        self->_lastStatus = "فشل المصادقة (تحقق من اسم المستخدم وكلمة المرور) ❌";
+                        self->_lastError = "auth_refused_" + String(rc);
+                    } else {
+                        self->_lastStatus = "رفض الخادم الاتصال (رمز " + String(rc) + ") ❌";
+                        self->_lastError = "conn_refused_" + String(rc);
+                    }
+                } else if (event->error_handle->error_type == MQTT_ERROR_TYPE_TCP_TRANSPORT) {
+                    self->_lastStatus = "تعذر الاتصال بالخادم (تحقق من العنوان والإنترنت) ❌";
+                    self->_lastError = "tls_or_tcp_err_" + String((int)event->error_handle->esp_tls_last_esp_err);
+                }
+            }
+            break;
+
+        default:
+            break;
+    }
+}
+
+void CloudMqttManager::loop() {
+    if (_reloadRequested) {
+        _reloadRequested = false;
+        stopClient();
+        loadConfig();
+    }
+
+    if (!_enabled || _host.isEmpty()) {
+        if (_client != nullptr) stopClient();
+        return;
+    }
+
+    if (WiFi.status() != WL_CONNECTED) {
+        return;
+    }
+
+    // Start client once Wi-Fi + system clock are ready (needed for TLS certificate validation)
+    if (_client == nullptr) {
+        if (isSystemTimeValid() || millis() > 25000) {
+            if (_lastConnectAttemptMs == 0 || millis() - _lastConnectAttemptMs >= 10000) {
+                startClient();
+            }
+        }
+        return;
+    }
+
+    if (_justConnected) {
+        _justConnected = false;
+        esp_mqtt_client_publish(_client, _availTopic.c_str(), "online", 0, 1, 1);
+        esp_mqtt_client_subscribe(_client, _cmdTopic.c_str(), 1);
+        LOG_SYS("CLOUD", "Connected to Cloud MQTT broker: %s (topic: vivosmart/%s)", _host.c_str(), _deviceId.c_str());
+        publishState();
+    }
+
+    if (!_connected) return;
+
+    // Process queued remote commands safely on Core 0
+    std::vector<String> batch;
+    if (_mutex && xSemaphoreTake(_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        if (!_cmdQueue.empty()) {
+            batch.swap(_cmdQueue);
+        }
+        xSemaphoreGive(_mutex);
+    }
+    for (const String& payload : batch) {
+        handleCommand(payload);
+    }
+
+    // Detect important local state changes so remote dashboards update immediately
+    int curAudioState = (int)audioManager.getState();
+    uint8_t curVol = audioManager.getVolume();
+    bool curEid = isEidMode();
+    if (curAudioState != _lastAudioState || curVol != _lastAudioVol || curEid != _lastEidMode) {
+        _stateDirty = true;
+    }
+
+    unsigned long nowMs = millis();
+    bool periodicDue = (_lastStatePubMs == 0 || nowMs - _lastStatePubMs >= STATE_PUBLISH_INTERVAL_MS);
+    bool dirtyDue = (_stateDirty && (nowMs - _lastStatePubMs >= STATE_MIN_PUSH_GAP_MS));
+    if (periodicDue || dirtyDue) {
+        _stateDirty = false;
+        publishState();
+    }
+}
+
+static String computeNextPrayerStr(const PrayerTimesResult& pt) {
+    if (!pt.valid) return "--";
+    time_t now = time(nullptr);
+    struct tm t;
+    localtime_r(&now, &t);
+    int curMin = t.tm_hour * 60 + t.tm_min;
+    const String names[5] = {"الفجر", "الظهر", "العصر", "المغرب", "العشاء"};
+    const String times[5] = {pt.fajr, pt.dhuhr, pt.asr, pt.maghrib, pt.isha};
+    for (int i = 0; i < 5; i++) {
+        if (times[i].length() >= 5) {
+            int pMin = times[i].substring(0, 2).toInt() * 60 + times[i].substring(3, 5).toInt();
+            if (pMin > curMin) {
+                return names[i] + " " + times[i];
+            }
+        }
+    }
+    return "الفجر " + pt.fajr;
+}
+
+String CloudMqttManager::buildStateJson() {
+    DynamicJsonDocument doc(3072);
+
+    bool isPlaying = (audioManager.getState() != AUDIO_IDLE);
+    doc["online"] = true;
+    doc["deviceId"] = _deviceId;
+    doc["time"] = getCurrentTimeStr();
+    doc["greg"] = getCurrentDateStr();
+    doc["hijri"] = PrayerTimesEngine::gregorianToHijri(time(nullptr));
+    doc["uptime"] = (uint32_t)(millis() / 1000);
+    doc["freeHeap"] = ESP.getFreeHeap();
+    doc["ip"] = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
+    doc["ssid"] = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : "";
+
+    doc["playing"] = isPlaying;
+    doc["state"] = (int)audioManager.getState();
+    doc["adhan"] = audioManager.isAdhanPlaying();
+    doc["eidMode"] = isEidMode();
+    doc["volume"] = audioManager.getVolume();
+    doc["file"] = audioManager.getCurrentFile();
+    doc["status_text"] = isPlaying ? audioManager.getAudioDescription() : "متوقف";
+    doc["pos"] = audioManager.getAudioCurrentTime();
+    doc["dur"] = audioManager.getAudioFileDuration();
+
+    JsonObject sdObj = doc.createNestedObject("sd");
+    sdObj["connected"] = isSDReady();
+    sdObj["totalMB"] = getSDTotalMB();
+    sdObj["usedMB"] = getSDUsedMB();
+
+    PrayerTimesResult pt = getTodayPrayerSafe();
+    JsonObject prObj = doc.createNestedObject("prayers");
+    prObj["valid"] = pt.valid;
+    prObj["fajr"] = pt.fajr;
+    prObj["sunrise"] = pt.sunrise;
+    prObj["dhuhr"] = pt.dhuhr;
+    prObj["asr"] = pt.asr;
+    prObj["maghrib"] = pt.maghrib;
+    prObj["isha"] = pt.isha;
+    prObj["source"] = pt.source;
+    prObj["next"] = computeNextPrayerStr(pt);
+
+    // GPIO outputs (compact)
+    DynamicJsonDocument gpioDoc(1024);
+    if (deserializeJson(gpioDoc, getGpioOutputStatesJson()) == DeserializationError::Ok && gpioDoc.is<JsonArray>()) {
+        JsonArray outArr = doc.createNestedArray("gpio");
+        for (JsonObject g : gpioDoc.as<JsonArray>()) {
+            JsonObject o = outArr.createNestedObject();
+            o["pin"] = g["pin"];
+            o["state"] = g["state"];
+            o["mode"] = g["mode"];
+            o["label"] = g["label"];
+            o["scheduleActive"] = g["scheduleActive"];
+        }
+    }
+
+    // GPIO inputs (only configured pins to save payload)
+    DynamicJsonDocument inDoc(1024);
+    if (deserializeJson(inDoc, getGpioInputStatesJson()) == DeserializationError::Ok && inDoc.is<JsonArray>()) {
+        JsonArray inArr = doc.createNestedArray("inputs");
+        for (JsonObject inp : inDoc.as<JsonArray>()) {
+            if (inp["configured"] | false) {
+                JsonObject o = inArr.createNestedObject();
+                o["pin"] = inp["pin"];
+                o["name"] = inp["name"];
+                o["active"] = inp["active"];
+                o["lastTriggerAgoSec"] = inp["lastTriggerAgoSec"];
+            }
+        }
+    }
+
+    // Presence summary (compact)
+    DynamicJsonDocument presDoc(1536);
+    if (deserializeJson(presDoc, getPresenceStatusJson()) == DeserializationError::Ok && presDoc.is<JsonObject>()) {
+        JsonObject pObj = doc.createNestedObject("presence");
+        pObj["enabled"] = presDoc["enabled"] | false;
+        pObj["state"] = presDoc["state"] | "away";
+        pObj["mode"] = presDoc["mode"] | 2;
+        JsonArray devs = pObj.createNestedArray("devices");
+        if (presDoc["devices"].is<JsonArray>()) {
+            for (JsonObject d : presDoc["devices"].as<JsonArray>()) {
+                JsonObject o = devs.createNestedObject();
+                o["name"] = d["name"];
+                o["state"] = d["state"];
+                o["lastIp"] = d["lastIp"];
+                o["enabled"] = d["enabled"];
+            }
+        }
+    }
+
+    String out;
+    serializeJson(doc, out);
+    return out;
+}
+
+void CloudMqttManager::publishState() {
+    if (!_client || !_connected) return;
+    String json = buildStateJson();
+    esp_mqtt_client_publish(_client, _stateTopic.c_str(), json.c_str(), json.length(), 0, 1);
+    _lastStatePubMs = millis();
+    _lastAudioState = (int)audioManager.getState();
+    _lastAudioVol = audioManager.getVolume();
+    _lastEidMode = isEidMode();
+}
+
+void CloudMqttManager::publishResponse(const String& reqId, const String& action, bool ok, const String& extraJson) {
+    if (!_client || !_connected) return;
+    String out;
+    out.reserve(extraJson.length() + 128);
+    out = "{\"id\":\"" + reqId + "\",\"action\":\"" + action + "\",\"ok\":" + (ok ? "true" : "false");
+    if (extraJson.length() > 0) {
+        out += "," + extraJson;
+    }
+    out += "}";
+    esp_mqtt_client_publish(_client, _respTopic.c_str(), out.c_str(), out.length(), 1, 0);
+}
+
+String CloudMqttManager::buildLogsJson(int limit, const String& levelFilter) {
+    if (limit < 1) limit = 1;
+    if (limit > 35) limit = 35;
+    std::vector<String> logs = EventLogger::getInstance().getRecentLogs(limit, levelFilter);
+    String json;
+    json.reserve(min((size_t)(logs.size() * 140 + 32), (size_t)6500));
+    json = "[";
+    for (size_t i = 0; i < logs.size(); i++) {
+        String line = logs[i];
+        int p1 = line.indexOf('|'); if (p1 == -1) continue;
+        int p2 = line.indexOf('|', p1 + 1); if (p2 == -1) continue;
+        int p3 = line.indexOf('|', p2 + 1); if (p3 == -1) continue;
+        int p4 = line.indexOf('|', p3 + 1); if (p4 == -1) continue;
+        int p5 = line.indexOf('|', p4 + 1); if (p5 == -1) continue;
+
+        String ts = line.substring(0, p1);
+        String lvl = line.substring(p1 + 1, p2);
+        String cat = line.substring(p2 + 1, p3);
+        String msg = line.substring(p3 + 1, p4);
+        String heap = line.substring(p4 + 1, p5);
+        String uptime = line.substring(p5 + 1);
+
+        msg.replace("\\", "\\\\");
+        msg.replace("\"", "\\\"");
+
+        String entry = "{\"timestamp\":\"" + ts + "\",\"level\":\"" + lvl + "\",\"category\":\"" + cat + "\",\"message\":\"" + msg + "\",\"freeHeap\":" + heap + ",\"uptime\":" + uptime + "}";
+        if (json.length() + entry.length() + 4 > 6500) break;
+        if (json.length() > 1) json += ",";
+        json += entry;
+    }
+    json += "]";
+    return json;
+}
+
+static bool isAudioFilename(const String& name) {
+    String lower = name;
+    lower.toLowerCase();
+    return lower.endsWith(".mp3") || lower.endsWith(".wav") || lower.endsWith(".aac") || lower.endsWith(".m4a");
+}
+
+static void collectAudioFiles(File dir, const String& prefix, std::vector<String>& out, int depth, size_t maxFiles) {
+    if (depth > 2 || out.size() >= maxFiles) return;
+    File f = dir.openNextFile();
+    while (f && out.size() < maxFiles) {
+        String fname = String(f.name());
+        int slash = fname.lastIndexOf('/');
+        String base = (slash >= 0) ? fname.substring(slash + 1) : fname;
+        if (base.startsWith(".") || base == "logs" || base == "prayer_csv" || base == "System Volume Information") {
+            f.close();
+            f = dir.openNextFile();
+            continue;
+        }
+        String rel = prefix.isEmpty() ? base : (prefix + "/" + base);
+        if (f.isDirectory()) {
+            collectAudioFiles(f, rel, out, depth + 1, maxFiles);
+        } else if (isAudioFilename(base)) {
+            out.push_back(rel);
+        }
+        f.close();
+        f = dir.openNextFile();
+    }
+}
+
+String CloudMqttManager::buildFilesJson() {
+    if (!isSDReady()) return "[]";
+    if (!tryLockSD(300)) return "[]";
+    std::vector<String> files;
+    File root = SD.open("/");
+    if (root) {
+        collectAudioFiles(root, "", files, 0, 60);
+        root.close();
+    }
+    unlockSD();
+
+    DynamicJsonDocument doc(4096);
+    JsonArray arr = doc.to<JsonArray>();
+    for (const String& rel : files) {
+        arr.add(rel);
+    }
+    String out;
+    serializeJson(doc, out);
+    return out;
+}
+
+String CloudMqttManager::buildRadiosJson() {
+    if (!LittleFS.exists("/radios.json")) return "[]";
+    File f = LittleFS.open("/radios.json", "r");
+    if (!f) return "[]";
+    size_t sz = f.size();
+    if (sz > 6000) {
+        f.close();
+        return "[]";
+    }
+    String content = f.readString();
+    f.close();
+    content.trim();
+    return content.length() > 0 ? content : "[]";
+}
+
+void CloudMqttManager::handleCommand(const String& payload) {
+    DynamicJsonDocument doc(1536);
+    DeserializationError err = deserializeJson(doc, payload);
+    if (err != DeserializationError::Ok) return;
+
+    String reqId = doc["id"] | "";
+    String action = doc["action"] | "";
+    String pass = doc["pass"] | "";
+
+    // Sanitize reqId / action for safe JSON embedding
+    reqId.replace("\"", "");
+    action.replace("\"", "");
+
+    // Verify device password (matches Web UI / Flutter app auth)
+    Preferences authPrefs;
+    authPrefs.begin("auth", true);
+    String savedPass = authPrefs.getString("password", "admin");
+    authPrefs.end();
+
+    if (pass != savedPass) {
+        LOG_W("CLOUD", "Rejected unauthorized cloud command '%s'", action.c_str());
+        publishResponse(reqId, action, false, "\"error\":\"invalid_password\"");
+        return;
+    }
+
+    if (action == "auth") {
+        publishResponse(reqId, action, true, "\"state\":" + buildStateJson());
+        return;
+    }
+
+    if (action == "refresh" || action == "status") {
+        String st = buildStateJson();
+        publishState();
+        publishResponse(reqId, action, true, "\"state\":" + st);
+        return;
+    }
+
+    if (action == "audio_stop") {
+        if (audioManager.isAdhanPlaying()) {
+            publishResponse(reqId, action, false, "\"error\":\"adhan_playing\"");
+            return;
+        }
+        AudioMessage msg = {CMD_STOP, 0, 0, 0, 0, 0, 0};
+        xQueueSend(audioQueue, &msg, 0);
+        _stateDirty = true;
+        publishResponse(reqId, action, true);
+        return;
+    }
+
+    if (action == "audio_pause") {
+        if (audioManager.isAdhanPlaying()) {
+            publishResponse(reqId, action, false, "\"error\":\"adhan_playing\"");
+            return;
+        }
+        AudioMessage msg = {CMD_PAUSE, 0, 0, 0, 0, 0, 0};
+        xQueueSend(audioQueue, &msg, 0);
+        _stateDirty = true;
+        publishResponse(reqId, action, true);
+        return;
+    }
+
+    if (action == "audio_resume") {
+        AudioMessage msg = {CMD_RESUME, 0, 0, 0, 0, 0, 0};
+        xQueueSend(audioQueue, &msg, 0);
+        _stateDirty = true;
+        publishResponse(reqId, action, true);
+        return;
+    }
+
+    if (action == "audio_seek") {
+        if (audioManager.isAdhanPlaying()) {
+            publishResponse(reqId, action, false, "\"error\":\"adhan_playing\"");
+            return;
+        }
+        int pos = doc["pos"] | 0;
+        if (pos < 0) pos = 0;
+        AudioMessage msg = {CMD_SEEK, pos, 0, 0, 0, 0, 0};
+        xQueueSend(audioQueue, &msg, 0);
+        publishResponse(reqId, action, true);
+        return;
+    }
+
+    if (action == "audio_volume") {
+        if (audioManager.isAdhanPlaying()) {
+            publishResponse(reqId, action, false, "\"error\":\"adhan_playing\"");
+            return;
+        }
+        int vol = doc["volume"] | 15;
+        if (vol < 0) vol = 0;
+        if (vol > 30) vol = 30;
+        AudioMessage msg = {CMD_SET_VOLUME, vol, 0, 0, 0, 0, 0};
+        xQueueSend(audioQueue, &msg, 0);
+        _stateDirty = true;
+        publishResponse(reqId, action, true, "\"volume\":" + String(vol));
+        return;
+    }
+
+    if (action == "audio_play") {
+        if (audioManager.isAdhanPlaying()) {
+            publishResponse(reqId, action, false, "\"error\":\"adhan_playing\"");
+            return;
+        }
+        String file = doc["file"] | "";
+        String desc = doc["desc"] | "";
+        int vol = doc["volume"] | 0;
+        if (file.isEmpty()) {
+            publishResponse(reqId, action, false, "\"error\":\"missing_file\"");
+            return;
+        }
+        if (vol < 0) vol = 0;
+        if (vol > 30) vol = 30;
+        if (desc.length() > 0) {
+            audioManager.setAudioDescription(desc);
+        } else if (file.startsWith("http://") || file.startsWith("https://")) {
+            audioManager.setAudioDescription("بث مباشر (عن بعد)");
+        } else {
+            audioManager.setAudioDescription(file);
+        }
+        sendPlayCommand(file.c_str(), 0, 0, (uint8_t)vol, 0, 0);
+        _stateDirty = true;
+        publishResponse(reqId, action, true);
+        return;
+    }
+
+    if (action == "gpio_toggle") {
+        uint8_t pin = (uint8_t)(doc["pin"] | 0);
+        String mode = doc["mode"] | "";
+        bool newState = false;
+        bool ok = false;
+        if (doc.containsKey("state")) {
+            newState = doc["state"].as<bool>();
+            ok = setGpioOutputPin(pin, newState, mode.isEmpty() ? "continuous" : mode, 0);
+        } else {
+            ok = toggleGpioOutputPin(pin, &newState, mode, 0);
+        }
+        _stateDirty = true;
+        publishResponse(reqId, action, ok, "\"pin\":" + String(pin) + ",\"state\":" + (newState ? "true" : "false"));
+        return;
+    }
+
+    if (action == "gpio_input_trigger") {
+        uint8_t pin = (uint8_t)(doc["pin"] | 0);
+        bool active = false;
+        String summary = "";
+        bool ok = triggerGpioInputPin(pin, &active, &summary);
+        _stateDirty = true;
+        publishResponse(reqId, action, ok, "\"pin\":" + String(pin) + ",\"active\":" + (active ? "true" : "false"));
+        return;
+    }
+
+    if (action == "eid_mode") {
+        bool en = doc["enabled"] | false;
+        setEidMode(en);
+        _stateDirty = true;
+        publishResponse(reqId, action, true, "\"eidMode\":" + String(isEidMode() ? "true" : "false"));
+        return;
+    }
+
+    if (action == "eid_takbeer") {
+        if (audioManager.isAdhanPlaying()) {
+            publishResponse(reqId, action, false, "\"error\":\"adhan_playing\"");
+            return;
+        }
+        String tf = getResolvedEidTakbeerFile();
+        if (tf.isEmpty()) {
+            publishResponse(reqId, action, false, "\"error\":\"no_takbeer_file\"");
+            return;
+        }
+        audioManager.setAudioDescription("تكبيرات العيد (عن بعد)");
+        sendPlayCommand(tf.c_str(), 1, 0, 27, 0, 0);
+        _stateDirty = true;
+        publishResponse(reqId, action, true);
+        return;
+    }
+
+    if (action == "get_logs") {
+        int limit = doc["limit"] | 25;
+        String level = doc["level"] | "";
+        String logsJson = buildLogsJson(limit, level);
+        publishResponse(reqId, action, true, "\"logs\":" + logsJson);
+        return;
+    }
+
+    if (action == "get_files") {
+        if (audioManager.getState() != AUDIO_IDLE) {
+            publishResponse(reqId, action, false, "\"error\":\"audio_playing\"");
+            return;
+        }
+        String filesJson = buildFilesJson();
+        publishResponse(reqId, action, true, "\"files\":" + filesJson);
+        return;
+    }
+
+    if (action == "get_radios") {
+        String radiosJson = buildRadiosJson();
+        publishResponse(reqId, action, true, "\"radios\":" + radiosJson);
+        return;
+    }
+
+    if (action == "get_scheduler") {
+        publishResponse(reqId, action, true, "\"alerts\":" + scheduler.getAlertsJson());
+        return;
+    }
+
+    if (action == "scheduler_toggle") {
+        int idx = doc["index"] | -1;
+        bool en = doc["enabled"] | true;
+        if (idx >= 0) {
+            scheduler.setAlertEnabled(idx, en);
+            publishResponse(reqId, action, true);
+        } else {
+            publishResponse(reqId, action, false, "\"error\":\"invalid_index\"");
+        }
+        return;
+    }
+
+    if (action == "presence_test") {
+        if (audioManager.isAdhanPlaying()) {
+            publishResponse(reqId, action, false, "\"error\":\"adhan_playing\"");
+            return;
+        }
+        String file = doc["file"] | "";
+        uint8_t vol = (uint8_t)(doc["volume"] | 0);
+        testPlayWelcome(file.length() > 0 ? file.c_str() : nullptr, vol);
+        _stateDirty = true;
+        publishResponse(reqId, action, true);
+        return;
+    }
+
+    if (action == "reboot") {
+        LOG_SYS("CLOUD", "Remote reboot requested via Cloud MQTT");
+        publishResponse(reqId, action, true);
+        xTaskCreate([](void*) {
+            vTaskDelay(pdMS_TO_TICKS(1500));
+            ESP.restart();
+            vTaskDelete(NULL);
+        }, "cloud_reboot", 2048, NULL, 1, NULL);
+        return;
+    }
+
+    publishResponse(reqId, action, false, "\"error\":\"unknown_action\"");
+}
+
+String CloudMqttManager::getStatusJson() {
+    DynamicJsonDocument doc(768);
+    doc["enabled"] = _enabled;
+    doc["connected"] = _connected;
+    doc["host"] = _host;
+    doc["port"] = _port;
+    doc["wsPort"] = _wsPort;
+    doc["user"] = _user;
+    doc["hasPass"] = (_pass.length() > 0);
+    doc["deviceId"] = _deviceId;
+    doc["useTls"] = _useTls;
+    doc["status"] = _lastStatus;
+    doc["error"] = _lastError;
+    doc["topicPrefix"] = "vivosmart/" + _deviceId;
+    String out;
+    serializeJson(doc, out);
+    return out;
+}

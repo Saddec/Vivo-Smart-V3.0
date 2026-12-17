@@ -186,6 +186,40 @@
         <button class="btn" onclick="saveApConfig()" style="margin-top:15px;"><i class="fas fa-save"></i> حفظ إعدادات الهوتسبوت</button>
       </div>
       <div class="glass-card">
+        <h3><i class="fas fa-cloud"></i> التحكم السحابي عن بُعد من أي مكان (HiveMQ Cloud MQTT)</h3>
+        <p style="font-size:0.85rem; color:#aaa; margin-bottom:10px;">الحل العملي لتخطي <strong>CGNAT</strong> والوصول للجهاز من التطبيق أو المتصفح من أي مكان في العالم مجاناً بدون IP عام أو فتح بورتات أو سيرفر محلي.</p>
+        <div style="margin-bottom:12px; display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <span>حالة السحابة: </span><span id="cloudStatusBadge" class="badge" style="background:#555; padding:4px 8px; border-radius:4px;">غير مفعل</span>
+          <span id="cloudTopicLabel" style="font-size:0.8rem; color:#00f2fe; font-family:monospace;"></span>
+        </div>
+        <label class="switch"><input type="checkbox" id="cloudToggle" onchange="toggleCloudFields()"><span class="slider"></span></label> تفعيل الربط السحابي (Cloud MQTT)
+        <div id="cloudFields" style="display:none; margin-top:15px;">
+          <label>عنوان الخادم (Cluster URL / Broker Host)</label>
+          <input type="text" id="cloudHost" placeholder="xxxx.s1.eu.hivemq.cloud" dir="ltr">
+          <div style="display:flex; gap:10px; flex-wrap:wrap;">
+            <div style="flex:1; min-width:130px;">
+              <label>منفذ الجهاز (TLS Port)</label>
+              <input type="number" id="cloudPort" value="8883" dir="ltr">
+            </div>
+            <div style="flex:1; min-width:130px;">
+              <label>منفذ المتصفح/التطبيق (WSS Port)</label>
+              <input type="number" id="cloudWsPort" value="8884" dir="ltr">
+            </div>
+          </div>
+          <label>اسم المستخدم (MQTT Username)</label>
+          <input type="text" id="cloudUser" placeholder="vivo_user" dir="ltr">
+          <label>كلمة المرور (MQTT Password)</label>
+          <input type="password" id="cloudPass" placeholder="••••••••" dir="ltr">
+          <label>معرّف الجهاز (Device ID - بدون مسافات)</label>
+          <input type="text" id="cloudDeviceId" placeholder="vivosmart-home" dir="ltr">
+          <div style="margin-top:10px; display:flex; align-items:center; gap:10px;">
+            <label class="switch"><input type="checkbox" id="cloudUseTls" checked><span class="slider"></span></label>
+            <span>تفعيل التشفير الآمن (TLS / SSL - مطلوب لـ HiveMQ Cloud)</span>
+          </div>
+        </div>
+        <button class="btn" onclick="saveCloudConfig()" style="margin-top:15px;"><i class="fas fa-cloud-upload-alt"></i> حفظ والاتصال بالسحابة</button>
+      </div>
+      <div class="glass-card">
         <h3><i class="fas fa-globe"></i> الوصول العالمي المباشر و DDNS (No-IP / DuckDNS / Dynu)</h3>
         <p style="font-size:0.85rem; color:#aaa; margin-bottom:10px;">يدعم التحديث التلقائي لعنوان <strong>IPv6 العالمي المباشر</strong> (لتخطي جدار CGNAT على شبكات الجوال والهوتسبوت بدون Port Forwarding) بالإضافة إلى IPv4.</p>
         <div id="globalIpv6Banner" style="margin-bottom:12px; padding:10px; border-radius:8px; background:rgba(46, 204, 113, 0.12); border:1px solid rgba(46, 204, 113, 0.35); display:none;">
