@@ -1,0 +1,77 @@
+name: Build VivoSmart App (Android APK & Windows)
+
+on:
+  push:
+    branches:
+      - flutter-app
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Release APK
+        run: flutter build apk --release
+
+      - name: Prepare APK artifact
+        run: cp build/app/outputs/flutter-apk/app-release.apk VivoSmart.apk
+
+      - name: Upload VivoSmart.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: VivoSmart-Android-APK
+          path: VivoSmart.apk
+          retention-days: 30
+
+  build-windows:
+    name: Build Windows App
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Enable Windows desktop
+        run: flutter config --enable-windows-desktop
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Windows Release
+        run: flutter build windows --release
+
+      - name: Package Windows Release
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "VivoSmart_Windows.zip" -Force
+
+      - name: Upload VivoSmart_Windows.zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: VivoSmart-Windows
+          path: VivoSmart_Windows.zip
+          retention-days: 30
