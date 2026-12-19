@@ -578,7 +578,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                             const SizedBox(height: 16),
                             Center(
                               child: Text(
-                                'Vivo Smart v1.0.15',
+                                'Vivo Smart v1.0.16',
                                 style: GoogleFonts.cairo(
                                   color: Colors.white38,
                                   fontSize: 12,

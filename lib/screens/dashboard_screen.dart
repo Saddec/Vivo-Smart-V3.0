@@ -7437,6 +7437,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         ];
       case 1:
         return [
+          const _CloudMqttSettingsCard(),
+          const SizedBox(height: 20),
           const _DdnsSettingsCard(),
           const SizedBox(height: 20),
           const _TelegramSettingsCard(),
@@ -12363,6 +12365,226 @@ class _ApSettingsCardState extends ConsumerState<_ApSettingsCard> {
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
               side: BorderSide(color: Colors.white.withOpacity(0.08)),
               elevation: 8,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CloudMqttSettingsCard extends ConsumerStatefulWidget {
+  const _CloudMqttSettingsCard();
+
+  @override
+  ConsumerState<_CloudMqttSettingsCard> createState() => _CloudMqttSettingsCardState();
+}
+
+class _CloudMqttSettingsCardState extends ConsumerState<_CloudMqttSettingsCard> {
+  bool _enabled = false;
+  bool _connected = false;
+  bool _useTls = true;
+  bool _obscurePass = true;
+  bool _isSaving = false;
+  String _statusText = 'غير مفعل';
+  String _topicPrefix = '';
+
+  final _hostCtrl = TextEditingController();
+  final _portCtrl = TextEditingController(text: '8883');
+  final _wsPortCtrl = TextEditingController(text: '8884');
+  final _userCtrl = TextEditingController();
+  final _passCtrl = TextEditingController();
+  final _deviceIdCtrl = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _loadConfig();
+  }
+
+  @override
+  void dispose() {
+    _hostCtrl.dispose();
+    _portCtrl.dispose();
+    _wsPortCtrl.dispose();
+    _userCtrl.dispose();
+    _passCtrl.dispose();
+    _deviceIdCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadConfig() async {
+    final data = await ref.read(apiServiceProvider).getCloudConfig();
+    if (!mounted || data.isEmpty) return;
+    setState(() {
+      _enabled = data['enabled'] == true || data['enabled'] == 1 || data['enabled'] == '1';
+      _connected = data['connected'] == true;
+      _useTls = data['useTls'] != false;
+      _hostCtrl.text = (data['host'] ?? '').toString();
+      _portCtrl.text = (data['port'] ?? 8883).toString();
+      _wsPortCtrl.text = (data['wsPort'] ?? 8884).toString();
+      _userCtrl.text = (data['user'] ?? '').toString();
+      _passCtrl.text = (data['hasPass'] == true) ? '********' : '';
+      _deviceIdCtrl.text = (data['deviceId'] ?? '').toString();
+      _statusText = (data['status'] ?? (_enabled ? 'مفعل' : 'غير مفعل')).toString();
+      _topicPrefix = (data['topicPrefix'] ?? '').toString();
+    });
+  }
+
+  InputDecoration _fieldDeco(String label, String hint, {Widget? suffix}) {
+    return InputDecoration(
+      labelText: label,
+      hintText: hint,
+      labelStyle: GoogleFonts.cairo(color: const Color(0xFFADCCFF), fontSize: 12.5, fontWeight: FontWeight.bold),
+      hintStyle: GoogleFonts.cairo(color: Colors.white30, fontSize: 12),
+      suffixIcon: suffix,
+      filled: true,
+      fillColor: Colors.white.withOpacity(0.04),
+      border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide(color: Colors.white.withOpacity(0.1))),
+      enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide(color: Colors.white.withOpacity(0.1))),
+      focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: const BorderSide(color: Color(0xFF00F2FE), width: 1.5)),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isErr = _statusText.contains('❌');
+    final badgeColor = _connected ? Colors.green : (isErr ? Colors.redAccent : (_enabled ? const Color(0xFF00F2FE) : Colors.white54));
+
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: const Color(0x7316132C),
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: const Color(0xFF00F2FE).withOpacity(0.25)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.cloud_outlined, color: Color(0xFF00F2FE), size: 22),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'التحكم السحابي عن بُعد (HiveMQ Cloud MQTT)',
+                  style: GoogleFonts.cairo(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15),
+                ),
+              ),
+              IconButton(
+                tooltip: 'تحديث الحالة',
+                icon: const Icon(Icons.refresh, color: Color(0xFF00F2FE), size: 20),
+                onPressed: _loadConfig,
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'يتخطى CGNAT ويعمل من أي مكان في العالم بدون IP عام أو فتح بورتات أو سيرفر محلي.',
+            style: GoogleFonts.cairo(color: Colors.white70, fontSize: 12),
+          ),
+          const SizedBox(height: 12),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: badgeColor.withOpacity(0.12),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: badgeColor.withOpacity(0.4)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('حالة السحابة: $_statusText', style: GoogleFonts.cairo(color: badgeColor, fontWeight: FontWeight.bold, fontSize: 13)),
+                if (_topicPrefix.isNotEmpty)
+                  Text('المعرّف: $_topicPrefix', style: const TextStyle(color: Colors.white70, fontSize: 11.5, fontFamily: 'monospace')),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            value: _enabled,
+            activeColor: const Color(0xFF00F2FE),
+            title: Text('تفعيل الربط السحابي (Cloud MQTT)', style: GoogleFonts.cairo(color: const Color(0xFFADCCFF), fontSize: 13.5, fontWeight: FontWeight.bold)),
+            onChanged: (v) => setState(() => _enabled = v),
+          ),
+          if (_enabled) ...[
+            const SizedBox(height: 8),
+            TextField(controller: _hostCtrl, textAlign: TextAlign.left, style: const TextStyle(color: Colors.white, fontSize: 13.5), decoration: _fieldDeco('عنوان الخادم (Cluster URL)', 'xxxx.s1.eu.hivemq.cloud')),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(child: TextField(controller: _portCtrl, keyboardType: TextInputType.number, textAlign: TextAlign.left, style: const TextStyle(color: Colors.white, fontSize: 13.5), decoration: _fieldDeco('منفذ TLS', '8883'))),
+                const SizedBox(width: 10),
+                Expanded(child: TextField(controller: _wsPortCtrl, keyboardType: TextInputType.number, textAlign: TextAlign.left, style: const TextStyle(color: Colors.white, fontSize: 13.5), decoration: _fieldDeco('منفذ المتصفح WSS', '8884'))),
+              ],
+            ),
+            const SizedBox(height: 10),
+            TextField(controller: _userCtrl, textAlign: TextAlign.left, style: const TextStyle(color: Colors.white, fontSize: 13.5), decoration: _fieldDeco('اسم مستخدم MQTT', 'vivo_user')),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _passCtrl,
+              obscureText: _obscurePass,
+              textAlign: TextAlign.left,
+              style: const TextStyle(color: Colors.white, fontSize: 13.5),
+              decoration: _fieldDeco(
+                'كلمة مرور MQTT',
+                '••••••••',
+                suffix: IconButton(
+                  icon: Icon(_obscurePass ? Icons.visibility_off : Icons.visibility, color: Colors.white54, size: 18),
+                  onPressed: () => setState(() => _obscurePass = !_obscurePass),
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(controller: _deviceIdCtrl, textAlign: TextAlign.left, style: const TextStyle(color: Colors.white, fontSize: 13.5), decoration: _fieldDeco('معرّف الجهاز (Device ID)', 'vivosmart-5ce0')),
+            const SizedBox(height: 6),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              value: _useTls,
+              activeColor: const Color(0xFF00F2FE),
+              title: Text('تشفير TLS الآمن (مطلوب لـ HiveMQ Cloud)', style: GoogleFonts.cairo(color: Colors.white70, fontSize: 12.5)),
+              onChanged: (v) => setState(() => _useTls = v),
+            ),
+          ],
+          const SizedBox(height: 14),
+          ElevatedButton.icon(
+            onPressed: _isSaving
+                ? null
+                : () async {
+                    setState(() => _isSaving = true);
+                    final cleanHost = _hostCtrl.text.trim().replaceAll(RegExp(r'^mqtts?://', caseSensitive: false), '').split('/').first;
+                    final ok = await ref.read(apiServiceProvider).saveCloudConfig(
+                          enabled: _enabled,
+                          host: cleanHost,
+                          port: int.tryParse(_portCtrl.text.trim()) ?? 8883,
+                          wsPort: int.tryParse(_wsPortCtrl.text.trim()) ?? 8884,
+                          user: _userCtrl.text.trim(),
+                          pass: _passCtrl.text,
+                          deviceId: _deviceIdCtrl.text.trim(),
+                          useTls: _useTls,
+                        );
+                    if (mounted) {
+                      setState(() => _isSaving = false);
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text(ok ? 'تم حفظ إعدادات السحابة وجاري الاتصال...' : 'فشل حفظ إعدادات السحابة'),
+                          backgroundColor: ok ? Colors.green : Colors.redAccent,
+                        ),
+                      );
+                      await Future.delayed(const Duration(seconds: 3));
+                      if (mounted) _loadConfig();
+                    }
+                  },
+            icon: _isSaving
+                ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                : const Icon(Icons.cloud_upload_outlined),
+            label: Text('حفظ والاتصال بالسحابة', style: GoogleFonts.cairo(fontWeight: FontWeight.bold)),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF00A8E8),
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(vertical: 13),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
             ),
           ),
         ],

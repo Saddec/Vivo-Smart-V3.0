@@ -67,7 +67,12 @@ jobs:
       - name: Package Windows Release
         shell: pwsh
         run: |
-          Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "VivoSmart_Windows.zip" -Force
+          $rel = "build\windows\x64\runner\Release"
+          foreach ($dll in @("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
+            $src = Join-Path "$env:WINDIR\System32" $dll
+            if (Test-Path $src) { Copy-Item $src -Destination $rel -Force }
+          }
+          Compress-Archive -Path "$rel\*" -DestinationPath "VivoSmart_Windows.zip" -Force
 
       - name: Upload VivoSmart_Windows.zip
         uses: actions/upload-artifact@v4

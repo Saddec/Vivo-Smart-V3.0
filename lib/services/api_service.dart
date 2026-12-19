@@ -1406,6 +1406,55 @@ class ApiService {
     }
   }
 
+  // --- Cloud MQTT Remote Control APIs ---
+  Future<Map<String, dynamic>> getCloudConfig() async {
+    try {
+      final response = await _dio.get('/api/cloud/config');
+      final data = response.data is String ? jsonDecode(response.data) : response.data;
+      return data is Map<String, dynamic> ? data : {};
+    } catch (e) {
+      debugPrint('Error getting Cloud MQTT config: $e');
+      return {};
+    }
+  }
+
+  Future<bool> saveCloudConfig({
+    required bool enabled,
+    required String host,
+    required int port,
+    required int wsPort,
+    required String user,
+    required String pass,
+    required String deviceId,
+    required bool useTls,
+  }) async {
+    try {
+      final body =
+          'enabled=${enabled ? 1 : 0}'
+          '&host=${Uri.encodeComponent(host)}'
+          '&port=$port'
+          '&wsPort=$wsPort'
+          '&user=${Uri.encodeComponent(user)}'
+          '&pass=${Uri.encodeComponent(pass)}'
+          '&deviceId=${Uri.encodeComponent(deviceId)}'
+          '&useTls=${useTls ? 1 : 0}';
+      final response = await _dio.post(
+        '/api/cloud/save',
+        data: body,
+        options: Options(
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          },
+        ),
+      );
+      final data = response.data is String ? jsonDecode(response.data) : response.data;
+      return data['ok'] == true;
+    } catch (e) {
+      debugPrint('Error saving Cloud MQTT config: $e');
+      return false;
+    }
+  }
+
   // --- OTA Firmware / LittleFS Update API ---
   Future<bool> uploadOtaUpdate({
     required String filePath,
