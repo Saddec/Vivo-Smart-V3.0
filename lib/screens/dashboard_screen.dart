@@ -9921,12 +9921,83 @@ class _AdhanSettingsCard extends ConsumerStatefulWidget {
 
 class _AdhanSettingsCardState extends ConsumerState<_AdhanSettingsCard> {
   String? _fajrFile;
-  String? _otherFile;
+  String? _dhuhrFile;
+  String? _asrFile;
+  String? _maghribFile;
+  String? _ishaFile;
   String? _iqamaFile;
+  bool _fridayEnabled = true;
+  int _fridayMode = 0; // 0 = 1st at Dhuhr + 2nd after gap, 1 = 1st before Dhuhr + 2nd at Dhuhr
+  bool _fridaySkipIqama = true;
+  String? _fridayFile1; // null or '' => same as Dhuhr
+  String? _fridayFile2; // null or '' => same as Dhuhr
+  final TextEditingController _fridayGapController = TextEditingController(text: '20');
   final List<bool> _iqamaEnabled = List.filled(5, false);
   final List<TextEditingController> _iqamaDelays = List.generate(5, (_) => TextEditingController(text: '10'));
   bool _initialized = false;
   bool _isSaving = false;
+
+  @override
+  void dispose() {
+    _fridayGapController.dispose();
+    for (final c in _iqamaDelays) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  InputDecoration _dropdownDecoration(String label) {
+    return InputDecoration(
+      labelText: label,
+      labelStyle: GoogleFonts.cairo(color: const Color(0xFFADCCFF), fontSize: 13, fontWeight: FontWeight.bold),
+      filled: true,
+      fillColor: Colors.white.withOpacity(0.04),
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(16),
+        borderSide: BorderSide(color: Colors.white.withOpacity(0.08)),
+      ),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(16),
+        borderSide: BorderSide(color: Colors.white.withOpacity(0.08)),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(16),
+        borderSide: const BorderSide(color: Color(0xFF00F2FE), width: 1.5),
+      ),
+    );
+  }
+
+  Widget _buildAudioDropdown({
+    required String label,
+    required List<String> audioFiles,
+    required String? currentValue,
+    required ValueChanged<String?> onChanged,
+    String? emptyOptionLabel,
+  }) {
+    final matched = (currentValue == null || currentValue.isEmpty)
+        ? (emptyOptionLabel != null ? '' : null)
+        : _findMatchingFile(audioFiles, currentValue);
+    final items = <DropdownMenuItem<String>>[
+      if (emptyOptionLabel != null)
+        DropdownMenuItem(
+          value: '',
+          child: Text(emptyOptionLabel, style: GoogleFonts.cairo(color: Colors.white70, fontSize: 13), overflow: TextOverflow.ellipsis, maxLines: 1),
+        ),
+      ...audioFiles.map((f) => DropdownMenuItem(
+            value: f,
+            child: Text(f, style: GoogleFonts.cairo(color: Colors.white, fontSize: 13), overflow: TextOverflow.ellipsis, maxLines: 1),
+          )),
+    ];
+    return DropdownButtonFormField<String>(
+      isExpanded: true,
+      dropdownColor: const Color(0xFF1C132E),
+      value: matched,
+      style: const TextStyle(color: Colors.white),
+      decoration: _dropdownDecoration(label),
+      items: items,
+      onChanged: onChanged,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -9962,10 +10033,25 @@ class _AdhanSettingsCardState extends ConsumerState<_AdhanSettingsCard> {
       ),
       data: (config) {
         if (!_initialized) {
+          final legacy = config['adhan'] as String?;
           _fajrFile = config['fajr'] as String?;
-          _otherFile = config['adhan'] as String?;
+          _dhuhrFile = (config['dhuhr'] as String?)?.isNotEmpty == true ? config['dhuhr'] as String : legacy;
+          _asrFile = (config['asr'] as String?)?.isNotEmpty == true ? config['asr'] as String : legacy;
+          _maghribFile = (config['maghrib'] as String?)?.isNotEmpty == true ? config['maghrib'] as String : legacy;
+          _ishaFile = (config['isha'] as String?)?.isNotEmpty == true ? config['isha'] as String : legacy;
           _iqamaFile = config['iqama'] as String?;
-          
+
+          _fridayEnabled = config['fri_en'] == null
+              ? true
+              : (config['fri_en'] == true || config['fri_en'] == 1 || config['fri_en'] == '1');
+          _fridayGapController.text = (config['fri_gap'] ?? 20).toString();
+          _fridayMode = int.tryParse((config['fri_mode'] ?? 0).toString()) == 1 ? 1 : 0;
+          _fridaySkipIqama = config['fri_skip_iqama'] == null
+              ? true
+              : (config['fri_skip_iqama'] == true || config['fri_skip_iqama'] == 1 || config['fri_skip_iqama'] == '1');
+          _fridayFile1 = (config['fri_file1'] as String?) ?? '';
+          _fridayFile2 = (config['fri_file2'] as String?) ?? '';
+
           for (int i = 0; i < 5; i++) {
             _iqamaEnabled[i] = (config['iqama_en_$i'] == 1 || config['iqama_en_$i'] == '1' || config['iqama_en_$i'] == true);
             _iqamaDelays[i].text = (config['iqama_del_$i'] ?? '10').toString();
@@ -9996,110 +10082,141 @@ class _AdhanSettingsCardState extends ConsumerState<_AdhanSettingsCard> {
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      'ضبط ملفات الأذان والإقامة',
+                      'ضبط ملف أذان منفصل لكل صلاة والإقامة',
                       style: GoogleFonts.cairo(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15),
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
                 ],
               ),
-              const SizedBox(height: 20),
+              const SizedBox(height: 18),
 
-              DropdownButtonFormField<String>(
-                isExpanded: true,
-                dropdownColor: const Color(0xFF1C132E),
-                value: _findMatchingFile(audioFiles, _fajrFile),
-                style: const TextStyle(color: Colors.white),
-                decoration: InputDecoration(
-                  labelText: 'أذان الفجر',
-                  labelStyle: GoogleFonts.cairo(color: const Color(0xFFADCCFF), fontSize: 13, fontWeight: FontWeight.bold),
-                  filled: true,
-                  fillColor: Colors.white.withOpacity(0.04),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(16),
-                    borderSide: BorderSide(color: Colors.white.withOpacity(0.08)),
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(16),
-                    borderSide: BorderSide(color: Colors.white.withOpacity(0.08)),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(16),
-                    borderSide: const BorderSide(color: Color(0xFF00F2FE), width: 1.5),
-                  ),
-                ),
-                items: audioFiles.map((f) => DropdownMenuItem(value: f, child: Text(f, style: GoogleFonts.cairo(color: Colors.white, fontSize: 13), overflow: TextOverflow.ellipsis, maxLines: 1))).toList(),
-                onChanged: (val) {
-                  setState(() {
-                    _fajrFile = val;
-                  });
-                },
+              _buildAudioDropdown(
+                label: 'أذان الفجر',
+                audioFiles: audioFiles,
+                currentValue: _fajrFile,
+                onChanged: (val) => setState(() => _fajrFile = val),
               ),
               const SizedBox(height: 12),
-
-              DropdownButtonFormField<String>(
-                isExpanded: true,
-                dropdownColor: const Color(0xFF1C132E),
-                value: _findMatchingFile(audioFiles, _otherFile),
-                style: const TextStyle(color: Colors.white),
-                decoration: InputDecoration(
-                  labelText: 'باقي الصلوات',
-                  labelStyle: GoogleFonts.cairo(color: const Color(0xFFADCCFF), fontSize: 13, fontWeight: FontWeight.bold),
-                  filled: true,
-                  fillColor: Colors.white.withOpacity(0.04),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(16),
-                    borderSide: BorderSide(color: Colors.white.withOpacity(0.08)),
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(16),
-                    borderSide: BorderSide(color: Colors.white.withOpacity(0.08)),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(16),
-                    borderSide: const BorderSide(color: Color(0xFF00F2FE), width: 1.5),
-                  ),
-                ),
-                items: audioFiles.map((f) => DropdownMenuItem(value: f, child: Text(f, style: GoogleFonts.cairo(color: Colors.white, fontSize: 13), overflow: TextOverflow.ellipsis, maxLines: 1))).toList(),
-                onChanged: (val) {
-                  setState(() {
-                    _otherFile = val;
-                  });
-                },
+              _buildAudioDropdown(
+                label: 'أذان الظهر',
+                audioFiles: audioFiles,
+                currentValue: _dhuhrFile,
+                onChanged: (val) => setState(() => _dhuhrFile = val),
               ),
               const SizedBox(height: 12),
-
-              DropdownButtonFormField<String>(
-                isExpanded: true,
-                dropdownColor: const Color(0xFF1C132E),
-                value: _findMatchingFile(audioFiles, _iqamaFile),
-                style: const TextStyle(color: Colors.white),
-                decoration: InputDecoration(
-                  labelText: 'ملف الإقامة',
-                  labelStyle: GoogleFonts.cairo(color: const Color(0xFFADCCFF), fontSize: 13, fontWeight: FontWeight.bold),
-                  filled: true,
-                  fillColor: Colors.white.withOpacity(0.04),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(16),
-                    borderSide: BorderSide(color: Colors.white.withOpacity(0.08)),
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(16),
-                    borderSide: BorderSide(color: Colors.white.withOpacity(0.08)),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(16),
-                    borderSide: const BorderSide(color: Color(0xFF00F2FE), width: 1.5),
-                  ),
-                ),
-                items: audioFiles.map((f) => DropdownMenuItem(value: f, child: Text(f, style: GoogleFonts.cairo(color: Colors.white, fontSize: 13), overflow: TextOverflow.ellipsis, maxLines: 1))).toList(),
-                onChanged: (val) {
-                  setState(() {
-                    _iqamaFile = val;
-                  });
-                },
+              _buildAudioDropdown(
+                label: 'أذان العصر',
+                audioFiles: audioFiles,
+                currentValue: _asrFile,
+                onChanged: (val) => setState(() => _asrFile = val),
               ),
-              const SizedBox(height: 28),
+              const SizedBox(height: 12),
+              _buildAudioDropdown(
+                label: 'أذان المغرب',
+                audioFiles: audioFiles,
+                currentValue: _maghribFile,
+                onChanged: (val) => setState(() => _maghribFile = val),
+              ),
+              const SizedBox(height: 12),
+              _buildAudioDropdown(
+                label: 'أذان العشاء',
+                audioFiles: audioFiles,
+                currentValue: _ishaFile,
+                onChanged: (val) => setState(() => _ishaFile = val),
+              ),
+              const SizedBox(height: 12),
+              _buildAudioDropdown(
+                label: 'ملف الإقامة',
+                audioFiles: audioFiles,
+                currentValue: _iqamaFile,
+                onChanged: (val) => setState(() => _iqamaFile = val),
+              ),
+              const SizedBox(height: 24),
+
+              // Friday Dual Adhan Settings
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: Colors.white.withOpacity(0.04),
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: const Color(0xFF00F2FE).withOpacity(0.25)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Expanded(
+                          child: Text(
+                            'أذانا يوم الجمعة (أذانان للجمعة)',
+                            style: GoogleFonts.cairo(color: Colors.white, fontWeight: FontWeight.w900, fontSize: 14),
+                          ),
+                        ),
+                        Switch(
+                          value: _fridayEnabled,
+                          activeColor: const Color(0xFF00F2FE),
+                          onChanged: (val) => setState(() => _fridayEnabled = val),
+                        ),
+                      ],
+                    ),
+                    if (_fridayEnabled) ...[
+                      const SizedBox(height: 10),
+                      DropdownButtonFormField<int>(
+                        isExpanded: true,
+                        dropdownColor: const Color(0xFF1C132E),
+                        value: _fridayMode,
+                        style: const TextStyle(color: Colors.white),
+                        decoration: _dropdownDecoration('نظام توقيت الأذانين'),
+                        items: [
+                          DropdownMenuItem(
+                            value: 0,
+                            child: Text('الأول عند الظهر، والثاني بعده بالمدة (النظام المصري)', style: GoogleFonts.cairo(color: Colors.white, fontSize: 12.5), overflow: TextOverflow.ellipsis),
+                          ),
+                          DropdownMenuItem(
+                            value: 1,
+                            child: Text('الأول قبل الظهر بالمدة، والثاني عند الظهر', style: GoogleFonts.cairo(color: Colors.white, fontSize: 12.5), overflow: TextOverflow.ellipsis),
+                          ),
+                        ],
+                        onChanged: (val) => setState(() => _fridayMode = val ?? 0),
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: _fridayGapController,
+                        keyboardType: TextInputType.number,
+                        style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.bold),
+                        decoration: _dropdownDecoration('المدة بين الأذانين (دقيقة — الطبيعي 15 إلى 20)'),
+                      ),
+                      const SizedBox(height: 8),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text('تخطي إقامة الظهر يوم الجمعة (لوجود الخطبة)', style: GoogleFonts.cairo(color: Colors.white70, fontSize: 12.5)),
+                        value: _fridaySkipIqama,
+                        activeColor: const Color(0xFF00F2FE),
+                        onChanged: (val) => setState(() => _fridaySkipIqama = val),
+                      ),
+                      const SizedBox(height: 8),
+                      _buildAudioDropdown(
+                        label: 'ملف الأذان الأول للجمعة (اختياري)',
+                        audioFiles: audioFiles,
+                        currentValue: _fridayFile1,
+                        emptyOptionLabel: 'نفس ملف أذان الظهر (افتراضي)',
+                        onChanged: (val) => setState(() => _fridayFile1 = val ?? ''),
+                      ),
+                      const SizedBox(height: 10),
+                      _buildAudioDropdown(
+                        label: 'ملف الأذان الثاني للجمعة (اختياري)',
+                        audioFiles: audioFiles,
+                        currentValue: _fridayFile2,
+                        emptyOptionLabel: 'نفس ملف أذان الظهر (افتراضي)',
+                        onChanged: (val) => setState(() => _fridayFile2 = val ?? ''),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(height: 24),
 
               Text(
                 'ضبط أوقات وتفعيل الإقامة للصلوات',
@@ -10192,20 +10309,34 @@ class _AdhanSettingsCardState extends ConsumerState<_AdhanSettingsCard> {
                     _isSaving = true;
                   });
 
+                  final gapVal = (int.tryParse(_fridayGapController.text.trim()) ?? 20).clamp(1, 90);
                   final payload = <String, String>{};
                   if (_fajrFile != null) payload['fajr'] = _fajrFile!;
-                  if (_otherFile != null) payload['adhan'] = _otherFile!;
+                  if (_dhuhrFile != null) {
+                    payload['dhuhr'] = _dhuhrFile!;
+                    payload['adhan'] = _dhuhrFile!;
+                  }
+                  if (_asrFile != null) payload['asr'] = _asrFile!;
+                  if (_maghribFile != null) payload['maghrib'] = _maghribFile!;
+                  if (_ishaFile != null) payload['isha'] = _ishaFile!;
                   if (_iqamaFile != null) payload['iqama'] = _iqamaFile!;
-                  
+
+                  payload['fri_en'] = _fridayEnabled ? '1' : '0';
+                  payload['fri_gap'] = gapVal.toString();
+                  payload['fri_mode'] = _fridayMode.toString();
+                  payload['fri_skip_iqama'] = _fridaySkipIqama ? '1' : '0';
+                  payload['fri_file1'] = _fridayFile1 ?? '';
+                  payload['fri_file2'] = _fridayFile2 ?? '';
+
                   for (int i = 0; i < 5; i++) {
                     payload['iqama_en_$i'] = _iqamaEnabled[i] ? '1' : '0';
-                    payload['iqama_del_$i'] = _iqamaDelays[i].text.trim().isEmpty 
-                        ? '10' 
+                    payload['iqama_del_$i'] = _iqamaDelays[i].text.trim().isEmpty
+                        ? '10'
                         : _iqamaDelays[i].text.trim();
                   }
 
                   final success = await ref.read(adhanConfigProvider.notifier).save(payload);
-                  
+
                   setState(() {
                     _isSaving = false;
                   });
@@ -10213,16 +10344,16 @@ class _AdhanSettingsCardState extends ConsumerState<_AdhanSettingsCard> {
                   if (context.mounted) {
                     ScaffoldMessenger.of(context).showSnackBar(
                       SnackBar(
-                        content: Text(success ? 'تم حفظ إعدادات الأذان بنجاح' : 'فشل حفظ الإعدادات'),
+                        content: Text(success ? 'تم حفظ ملفات الأذان وإعدادات الجمعة بنجاح' : 'فشل حفظ الإعدادات'),
                         backgroundColor: success ? Colors.green : Colors.redAccent,
                       ),
                     );
                   }
                 },
-                icon: _isSaving 
+                icon: _isSaving
                     ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
                     : const Icon(Icons.save_outlined),
-                label: Text('حفظ إعدادات الأذان والإقامة', style: GoogleFonts.cairo(fontWeight: FontWeight.bold)),
+                label: Text('حفظ إعدادات الأذان والجمعة والإقامة', style: GoogleFonts.cairo(fontWeight: FontWeight.bold)),
                 style: ElevatedButton.styleFrom(
                   backgroundColor: const Color(0xFF00F2FE),
                   foregroundColor: Colors.white,
