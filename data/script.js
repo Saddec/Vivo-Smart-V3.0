@@ -1275,11 +1275,17 @@ function populateFileSelects() {
     .map((f) => `<option value="${safeAttr(f.name)}">${safeText(f.name)}</option>`)
     .join('');
   const optionsWithNone = '<option value="">بدون صوت</option>' + options;
+  const optionsWithDefaultDhuhr = '<option value="">نفس ملف أذان الظهر (افتراضي)</option>' + options;
 
   [
-    'fajrAdhanFileSelect', 'adhanFileSelect', 'iqamaFileSelect', 'singleAlertFile',
+    'fajrAdhanFileSelect', 'dhuhrAdhanFileSelect', 'asrAdhanFileSelect',
+    'maghribAdhanFileSelect', 'ishaAdhanFileSelect', 'iqamaFileSelect', 'singleAlertFile',
     'eidTakbeerFile', 'playlistFileSelect', 'startupFileSelect', 'presenceAudioFile', 'presenceDevAudioFile'
   ].forEach((id) => { if ($(id)) $(id).innerHTML = options; });
+
+  ['friFile1Select', 'friFile2Select'].forEach((id) => {
+    if ($(id)) $(id).innerHTML = optionsWithDefaultDhuhr;
+  });
 
   [
     'gpioSchedAlertFile', 'gpioInputFile'
@@ -1447,26 +1453,56 @@ function closePreview() {
   if ($('audioPlayer')) $('audioPlayer').pause();
 }
 
+function toggleFridayAdhanFields() {
+  if ($('friAdhanFields')) {
+    $('friAdhanFields').style.display = $('friAdhanEnabled')?.checked ? 'flex' : 'none';
+  }
+}
+
 function saveAdhanAssignments() {
+  const dhuhrVal = $('dhuhrAdhanFileSelect')?.value || '';
   const payload = {
     fajr: $('fajrAdhanFileSelect')?.value || '',
-    adhan: $('adhanFileSelect')?.value || '',
-    iqama: $('iqamaFileSelect')?.value || ''
+    dhuhr: dhuhrVal,
+    asr: $('asrAdhanFileSelect')?.value || '',
+    maghrib: $('maghribAdhanFileSelect')?.value || '',
+    isha: $('ishaAdhanFileSelect')?.value || '',
+    adhan: dhuhrVal,
+    iqama: $('iqamaFileSelect')?.value || '',
+    fri_en: !!$('friAdhanEnabled')?.checked,
+    fri_gap: $('friAdhanGap')?.value || '20',
+    fri_mode: $('friAdhanMode')?.value || '0',
+    fri_skip_iqama: !!$('friSkipIqama')?.checked,
+    fri_file1: $('friFile1Select')?.value || '',
+    fri_file2: $('friFile2Select')?.value || ''
   };
   for (let i = 0; i < 5; i++) {
     payload[`iqama_en_${i}`] = !!$(`iqama_en_${i}`)?.checked;
     payload[`iqama_del_${i}`] = $(`iqama_del_${i}`)?.value || '10';
   }
   apiPost('/api/adhan/files', payload)
-    .then(() => toast('تم حفظ ملفات الأذان وتفضيلات الإقامة'))
+    .then(() => toast('تم حفظ ملفات الأذان وإعدادات الجمعة والإقامة'))
     .catch((err) => toast(`فشل الحفظ: ${err.message}`));
 }
 
 function loadAdhanSettings() {
   apiGet('/api/adhan/files', {}).then((data) => {
+    const fallbackAdhan = data.adhan || '';
     if (data.fajr && $('fajrAdhanFileSelect')) $('fajrAdhanFileSelect').value = data.fajr;
-    if (data.adhan && $('adhanFileSelect')) $('adhanFileSelect').value = data.adhan;
+    if ($('dhuhrAdhanFileSelect')) $('dhuhrAdhanFileSelect').value = data.dhuhr || fallbackAdhan;
+    if ($('asrAdhanFileSelect')) $('asrAdhanFileSelect').value = data.asr || fallbackAdhan;
+    if ($('maghribAdhanFileSelect')) $('maghribAdhanFileSelect').value = data.maghrib || fallbackAdhan;
+    if ($('ishaAdhanFileSelect')) $('ishaAdhanFileSelect').value = data.isha || fallbackAdhan;
     if (data.iqama && $('iqamaFileSelect')) $('iqamaFileSelect').value = data.iqama;
+
+    if ($('friAdhanEnabled')) $('friAdhanEnabled').checked = (data.fri_en !== false);
+    if ($('friAdhanGap')) $('friAdhanGap').value = data.fri_gap !== undefined ? data.fri_gap : 20;
+    if ($('friAdhanMode')) $('friAdhanMode').value = String(data.fri_mode !== undefined ? data.fri_mode : 0);
+    if ($('friSkipIqama')) $('friSkipIqama').checked = (data.fri_skip_iqama !== false);
+    if ($('friFile1Select')) $('friFile1Select').value = data.fri_file1 || '';
+    if ($('friFile2Select')) $('friFile2Select').value = data.fri_file2 || '';
+    toggleFridayAdhanFields();
+
     for (let i = 0; i < 5; i++) {
       const enCb = $(`iqama_en_${i}`);
       const delInput = $(`iqama_del_${i}`);

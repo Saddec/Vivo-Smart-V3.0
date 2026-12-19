@@ -1709,14 +1709,65 @@ void startWebServer() {
     server.on("/api/adhan/files", HTTP_POST, [](AsyncWebServerRequest *request) {
         Preferences prefs;
         prefs.begin("adhan_files", false);
-        prefs.putString("fajr", postValue(request, "fajr", "fajr_adhan.mp3"));
-        prefs.putString("adhan", postValue(request, "adhan", "adhan.mp3"));
-        prefs.putString("iqama", postValue(request, "iqama", "iqama.mp3"));
+        String legacyAdhan = prefs.getString("adhan", "adhan.mp3");
+        if (request->hasParam("adhan", true) || request->hasParam("adhan")) {
+            legacyAdhan = postValue(request, "adhan", legacyAdhan);
+            prefs.putString("adhan", legacyAdhan);
+        }
+        if (request->hasParam("fajr", true) || request->hasParam("fajr")) {
+            prefs.putString("fajr", postValue(request, "fajr", "fajr_adhan.mp3"));
+        }
+        if (request->hasParam("dhuhr", true) || request->hasParam("dhuhr")) {
+            String v = postValue(request, "dhuhr", "");
+            prefs.putString("dhuhr", v);
+            if (!v.isEmpty() && !request->hasParam("adhan", true) && !request->hasParam("adhan")) {
+                prefs.putString("adhan", v);
+            }
+        }
+        if (request->hasParam("asr", true) || request->hasParam("asr")) {
+            prefs.putString("asr", postValue(request, "asr", ""));
+        }
+        if (request->hasParam("maghrib", true) || request->hasParam("maghrib")) {
+            prefs.putString("maghrib", postValue(request, "maghrib", ""));
+        }
+        if (request->hasParam("isha", true) || request->hasParam("isha")) {
+            prefs.putString("isha", postValue(request, "isha", ""));
+        }
+        if (request->hasParam("iqama", true) || request->hasParam("iqama")) {
+            prefs.putString("iqama", postValue(request, "iqama", "iqama.mp3"));
+        }
         for (int i = 0; i < 5; i++) {
             String enKey = "iqama_en_" + String(i);
             String delKey = "iqama_del_" + String(i);
-            prefs.putBool(enKey.c_str(), postBool(request, enKey.c_str()));
-            prefs.putInt(delKey.c_str(), postValue(request, delKey.c_str(), "10").toInt());
+            if (request->hasParam(enKey, true) || request->hasParam(enKey)) {
+                prefs.putBool(enKey.c_str(), postBool(request, enKey.c_str()));
+            }
+            if (request->hasParam(delKey, true) || request->hasParam(delKey)) {
+                prefs.putInt(delKey.c_str(), postValue(request, delKey.c_str(), "10").toInt());
+            }
+        }
+        // Friday Dual Adhan settings
+        if (request->hasParam("fri_en", true) || request->hasParam("fri_en")) {
+            prefs.putBool("fri_en", postBool(request, "fri_en", true));
+        }
+        if (request->hasParam("fri_gap", true) || request->hasParam("fri_gap")) {
+            int gap = postValue(request, "fri_gap", "20").toInt();
+            if (gap < 1) gap = 1;
+            if (gap > 90) gap = 90;
+            prefs.putInt("fri_gap", gap);
+        }
+        if (request->hasParam("fri_mode", true) || request->hasParam("fri_mode")) {
+            int mode = postValue(request, "fri_mode", "0").toInt();
+            prefs.putInt("fri_mode", (mode == 1) ? 1 : 0);
+        }
+        if (request->hasParam("fri_skip_iqama", true) || request->hasParam("fri_skip_iqama")) {
+            prefs.putBool("fri_skip_iqama", postBool(request, "fri_skip_iqama", true));
+        }
+        if (request->hasParam("fri_file1", true) || request->hasParam("fri_file1")) {
+            prefs.putString("fri_file1", postValue(request, "fri_file1", ""));
+        }
+        if (request->hasParam("fri_file2", true) || request->hasParam("fri_file2")) {
+            prefs.putString("fri_file2", postValue(request, "fri_file2", ""));
         }
         prefs.end();
         loadIqamaConfig();
@@ -1724,11 +1775,20 @@ void startWebServer() {
     });
 
     server.on("/api/adhan/files", HTTP_GET, [](AsyncWebServerRequest *request) {
-        DynamicJsonDocument doc(512);
+        DynamicJsonDocument doc(1536);
         Preferences prefs;
         prefs.begin("adhan_files", true);
+        String legacyAdhan = prefs.getString("adhan", "adhan.mp3");
+        String dhuhr = prefs.getString("dhuhr", "");
+        String asr = prefs.getString("asr", "");
+        String maghrib = prefs.getString("maghrib", "");
+        String isha = prefs.getString("isha", "");
         doc["fajr"] = prefs.getString("fajr", "fajr_adhan.mp3");
-        doc["adhan"] = prefs.getString("adhan", "adhan.mp3");
+        doc["adhan"] = legacyAdhan;
+        doc["dhuhr"] = dhuhr.isEmpty() ? legacyAdhan : dhuhr;
+        doc["asr"] = asr.isEmpty() ? legacyAdhan : asr;
+        doc["maghrib"] = maghrib.isEmpty() ? legacyAdhan : maghrib;
+        doc["isha"] = isha.isEmpty() ? legacyAdhan : isha;
         doc["iqama"] = prefs.getString("iqama", "iqama.mp3");
         for (int i = 0; i < 5; i++) {
             String enKey = "iqama_en_" + String(i);
@@ -1737,6 +1797,13 @@ void startWebServer() {
             doc[enKey] = prefs.getBool(enKey.c_str(), defEnable);
             doc[delKey] = prefs.getInt(delKey.c_str(), 10);
         }
+        // Friday Dual Adhan settings
+        doc["fri_en"] = prefs.getBool("fri_en", true);
+        doc["fri_gap"] = prefs.getInt("fri_gap", 20);
+        doc["fri_mode"] = prefs.getInt("fri_mode", 0);
+        doc["fri_skip_iqama"] = prefs.getBool("fri_skip_iqama", true);
+        doc["fri_file1"] = prefs.getString("fri_file1", "");
+        doc["fri_file2"] = prefs.getString("fri_file2", "");
         prefs.end();
         sendJson(request, doc);
     });

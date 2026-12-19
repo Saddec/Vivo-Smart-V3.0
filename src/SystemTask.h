@@ -28,7 +28,15 @@ struct IqamaConfig {
     int delayMin[5];
 };
 
+struct FridayAdhanConfig {
+    bool enabled;       // Enable 2 Adhans on Friday (Jumu'ah)
+    int gapMinutes;     // Minutes between First and Second Adhan (default: 20, range 1..90)
+    int mode;           // 0 = First at Dhuhr & Second after gap (Egypt), 1 = First before Dhuhr & Second at Dhuhr
+    bool skipIqama;     // Skip Dhuhr Iqama on Friday (default: true, because Khutbah follows 2nd Adhan)
+};
+
 extern IqamaConfig currentIqamaConfig;
+extern FridayAdhanConfig currentFridayAdhanConfig;
 void loadIqamaConfig();
 extern String currentAudioDescription;
 PrayerTimesResult getTodayPrayerSafe();

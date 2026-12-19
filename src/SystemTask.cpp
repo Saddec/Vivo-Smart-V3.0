@@ -69,9 +69,13 @@ static time_t loadManualTimeStatus = 0;
 static time_t lastCSVLoad = 0;
 bool adhanPlayed[5] = {false};
 bool iqamaPlayed[5] = {false};
+bool fridayAdhan1Played = false;
+bool fridayAdhan2Played = false;
+unsigned long fridayAdhan1StartTime = 0;
 unsigned long adhanStartTime = 0;
 String todayHijri;
 IqamaConfig currentIqamaConfig;
+FridayAdhanConfig currentFridayAdhanConfig = {true, 20, 0, true};
 String currentAudioDescription = "";
 static bool setupApActive = false;
 static bool lastWifiConnected = false;
@@ -717,18 +721,51 @@ void loadIqamaConfig() {
         currentIqamaConfig.enabled[i] = prefs.getBool(enKey.c_str(), defEnable);
         currentIqamaConfig.delayMin[i] = prefs.getInt(delKey.c_str(), 10);
     }
+    currentFridayAdhanConfig.enabled = prefs.getBool("fri_en", true);
+    int gap = prefs.getInt("fri_gap", 20);
+    if (gap < 1) gap = 1;
+    if (gap > 90) gap = 90;
+    currentFridayAdhanConfig.gapMinutes = gap;
+    int mode = prefs.getInt("fri_mode", 0);
+    currentFridayAdhanConfig.mode = (mode == 1) ? 1 : 0;
+    currentFridayAdhanConfig.skipIqama = prefs.getBool("fri_skip_iqama", true);
     prefs.end();
 }
 
 static String getAdhanFile(int prayerIndex) {
-    String fajrFile, adhanFile;
     Preferences prefs;
     prefs.begin("adhan_files", true);
-    fajrFile = prefs.getString("fajr", "fajr_adhan.mp3");
-    adhanFile = prefs.getString("adhan", "adhan.mp3");
+    String legacyAdhan = prefs.getString("adhan", "adhan.mp3");
+    String chosen = "";
+    switch (prayerIndex) {
+        case 0: chosen = prefs.getString("fajr", "fajr_adhan.mp3"); break;
+        case 1: chosen = prefs.getString("dhuhr", ""); break;
+        case 2: chosen = prefs.getString("asr", ""); break;
+        case 3: chosen = prefs.getString("maghrib", ""); break;
+        case 4: chosen = prefs.getString("isha", ""); break;
+        default: chosen = legacyAdhan; break;
+    }
     prefs.end();
-    if (prayerIndex == 0) return fajrFile;
-    else return adhanFile;
+    chosen.trim();
+    if (chosen.isEmpty()) {
+        return (prayerIndex == 0) ? String("fajr_adhan.mp3") : legacyAdhan;
+    }
+    return chosen;
+}
+
+static String getFridayAdhanFile(int which) {
+    Preferences prefs;
+    prefs.begin("adhan_files", true);
+    String key = (which == 1) ? "fri_file1" : "fri_file2";
+    String chosen = prefs.getString(key.c_str(), "");
+    String dhuhrFile = prefs.getString("dhuhr", "");
+    String legacyAdhan = prefs.getString("adhan", "adhan.mp3");
+    prefs.end();
+    chosen.trim();
+    if (!chosen.isEmpty()) return chosen;
+    dhuhrFile.trim();
+    if (!dhuhrFile.isEmpty()) return dhuhrFile;
+    return legacyAdhan;
 }
 
 static String getIqamaFile() {
@@ -759,6 +796,9 @@ void checkPrayerTimes() {
             adhanPlayed[i] = false;
             iqamaPlayed[i] = false;
         }
+        fridayAdhan1Played = false;
+        fridayAdhan2Played = false;
+        fridayAdhan1StartTime = 0;
         if (isNewDayTransition) {
             lockPrayerData();
             todayPrayer.valid = false;
@@ -871,6 +911,42 @@ void checkPrayerTimes() {
 
     static int activePrayerIndex = -1;
     const String prayerNames[5] = {"الفجر", "الظهر", "العصر", "المغرب", "العشاء"};
+    bool isFridayDual = (t_now.tm_wday == 5 && currentFridayAdhanConfig.enabled);
+    int fri1Min = -1;
+    int fri2Min = -1;
+    if (isFridayDual && prayers[1].length() >= 5) {
+        int dH = prayers[1].substring(0, 2).toInt();
+        int dM = prayers[1].substring(3, 5).toInt();
+        int dhuhrMin = dH * 60 + dM;
+        int gap = currentFridayAdhanConfig.gapMinutes;
+        if (gap < 1) gap = 1;
+        if (gap > 90) gap = 90;
+        if (currentFridayAdhanConfig.mode == 1) {
+            fri1Min = (dhuhrMin >= gap) ? (dhuhrMin - gap) : 0;
+            fri2Min = dhuhrMin;
+        } else {
+            fri1Min = dhuhrMin;
+            fri2Min = dhuhrMin + gap;
+            if (fri2Min > 1438) fri2Min = 1438;
+        }
+    }
+
+    // Helper lambda: stop active audio 15 seconds before a target minute-of-day
+    auto stopAudioBeforeTarget = [&](int targetMin, bool alreadyPlayed, const char* label) {
+        if (alreadyPlayed || targetMin < 0) return;
+        struct tm t_target = t_now;
+        t_target.tm_hour = targetMin / 60;
+        t_target.tm_min = targetMin % 60;
+        t_target.tm_sec = 0;
+        time_t target_ts = mktime(&t_target);
+        time_t diff = target_ts - now_ts;
+        if (diff > 0 && diff <= 15 && audioManager.getState() != AUDIO_IDLE) {
+            Serial.printf("[System] Stopping audio playback 15s before %s\n", label);
+            LOG_SYS("SYSTEM", "Stopping audio playback 15s before %s", label);
+            AudioMessage msgCmd = {CMD_STOP, 0, 0, 0, 0, 0, 0};
+            xQueueSend(audioQueue, &msgCmd, 0);
+        }
+    };
 
     // Stop playing audio 15 seconds before any upcoming Adhan
     for (int i = 0; i < 5; i++) {
@@ -878,29 +954,78 @@ void checkPrayerTimes() {
             // User disabled Maghrib Adhan: let pre-Maghrib audio/radio continue playing smoothly
             continue;
         }
+        if (isFridayDual && i == 1) {
+            stopAudioBeforeTarget(fri1Min, fridayAdhan1Played, "الأذان الأول للجمعة");
+            stopAudioBeforeTarget(fri2Min, fridayAdhan2Played, "الأذان الثاني للجمعة");
+            continue;
+        }
         if (prayers[i].length() >= 5) {
             int hh = prayers[i].substring(0, 2).toInt();
             int mm = prayers[i].substring(3, 5).toInt();
-            struct tm t_prayer = t_now;
-            t_prayer.tm_hour = hh;
-            t_prayer.tm_min = mm;
-            t_prayer.tm_sec = 0;
-            time_t prayer_ts = mktime(&t_prayer);
-            if (!adhanPlayed[i]) {
-                time_t diff = prayer_ts - now_ts;
-                if (diff > 0 && diff <= 15) {
-                    if (audioManager.getState() != AUDIO_IDLE) {
-                        Serial.printf("[System] Stopping audio playback 15s before Adhan %d\n", i);
-                        LOG_SYS("SYSTEM", "Stopping audio playback 15s before Adhan %s", prayerNames[i].c_str());
-                        AudioMessage msgCmd = {CMD_STOP, 0, 0, 0, 0, 0, 0};
-                        xQueueSend(audioQueue, &msgCmd, 0);
-                    }
-                }
+            stopAudioBeforeTarget(hh * 60 + mm, adhanPlayed[i], prayerNames[i].c_str());
+        }
+    }
+
+    // Friday Dual Adhan trigger block (replaces single Dhuhr Adhan on Fridays when enabled)
+    if (isFridayDual && fri1Min >= 0 && fri2Min >= 0) {
+        if (fridayAdhan1Played && !fridayAdhan2Played && curMin < fri1Min) {
+            fridayAdhan1Played = false;
+        }
+        if (fridayAdhan2Played && iqamaPlayed[1] && curMin < fri2Min) {
+            fridayAdhan2Played = false;
+            adhanPlayed[1] = false;
+            iqamaPlayed[1] = false;
+        }
+
+        // First Adhan of Friday
+        if (curMin >= fri1Min && curMin < fri1Min + 2 && !fridayAdhan1Played) {
+            fridayAdhan1Played = true;
+            fridayAdhan1StartTime = millis();
+            if (scheduler.shouldSkipAdhan(1)) {
+                LOG_PR("PRAYER", "Skipping Friday First Adhan due to radio schedule override");
+            } else {
+                String file = getFridayAdhanFile(1);
+                audioManager.setAudioDescription("يرفع الآن الأذان الأول لصلاة الجمعة");
+                LOG_PR("PRAYER", "Triggering Friday First Adhan play command, file: %s", file.c_str());
+                sendPlayCommand(file.c_str(), 3, 0, 0);
+                setLedState(LED_ADHAN);
+                setOutputForAlert("أذان الجمعة الأول " + file, 0);
+            }
+        }
+
+        // Return LED to IDLE after Friday First Adhan finishes (while waiting for Second Adhan)
+        if (fridayAdhan1Played && !fridayAdhan2Played && fridayAdhan1StartTime > 0) {
+            if (millis() - fridayAdhan1StartTime > 15000 && audioManager.getState() == AUDIO_IDLE) {
+                setLedState(LED_IDLE);
+                fridayAdhan1StartTime = 0;
+            }
+        }
+
+        // Second Adhan of Friday
+        if (curMin >= fri2Min && curMin < fri2Min + 2 && !fridayAdhan2Played) {
+            fridayAdhan2Played = true;
+            adhanPlayed[1] = true;
+            adhanStartTime = millis();
+            activePrayerIndex = 1;
+            if (scheduler.shouldSkipAdhan(1)) {
+                LOG_PR("PRAYER", "Skipping Friday Second Adhan due to radio schedule override");
+            } else {
+                String file = getFridayAdhanFile(2);
+                audioManager.setAudioDescription("يرفع الآن الأذان الثاني لصلاة الجمعة");
+                LOG_PR("PRAYER", "Triggering Friday Second Adhan play command, file: %s", file.c_str());
+                sendPlayCommand(file.c_str(), 3, 0, 0);
+                setLedState(LED_ADHAN);
+                setOutputForAlert("أذان الجمعة الثاني " + file, 0);
+            }
+            if (currentFridayAdhanConfig.skipIqama) {
+                iqamaPlayed[1] = true;
+                LOG_PR("PRAYER", "Skipping Iqama for Friday prayer (configured in Friday settings)");
             }
         }
     }
 
     for (int i=0; i<5; i++) {
+        if (isFridayDual && i == 1) continue; // Handled by Friday Dual Adhan block above
         if (prayers[i].length() < 5) continue;
         int hh = prayers[i].substring(0, 2).toInt();
         int mm = prayers[i].substring(3, 5).toInt();
