@@ -15,7 +15,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -30,7 +30,13 @@ jobs:
         run: flutter pub get
 
       - name: Build Release APK
-        run: flutter build apk --release
+        shell: bash
+        run: |
+          set -o pipefail
+          flutter build apk --release 2>&1 | tee apk_build.log || {
+            echo "::error::$(tail -n 25 apk_build.log | tr '\n' ' ')"
+            exit 1
+          }
 
       - name: Prepare APK artifact
         run: cp build/app/outputs/flutter-apk/app-release.apk VivoSmart.apk
@@ -44,7 +50,7 @@ jobs:
 
   build-windows:
     name: Build Windows App
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -55,21 +61,6 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Ensure Visual Studio C++ ATL component
-        shell: pwsh
-        run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsPath = & $vswhere -latest -products * -property installationPath
-          Write-Host "VS Path: $vsPath"
-          $atl = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Recurse -Filter "atlbase.h" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $atl) {
-            Write-Host "ATL not found — installing Microsoft.VisualStudio.Component.VC.ATL..."
-            $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
-            Start-Process -FilePath $installer -ArgumentList "modify", "--installPath", "`"$vsPath`"", "--add", "Microsoft.VisualStudio.Component.VC.ATL", "--quiet", "--norestart", "--nocache" -Wait -NoNewWindow
-          } else {
-            Write-Host "ATL already installed: $($atl.FullName)"
-          }
-
       - name: Enable Windows desktop
         run: flutter config --enable-windows-desktop
 
@@ -77,7 +68,16 @@ jobs:
         run: flutter pub get
 
       - name: Build Windows Release
-        run: flutter build windows --release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          flutter build windows --release 2>&1 | Tee-Object -FilePath win_build.log
+          if ($LASTEXITCODE -ne 0) {
+            $errLines = (Get-Content win_build.log | Select-String -Pattern 'error|Error|CMake|FAILED|fatal|missing' | Select-Object -Last 15 | ForEach-Object { $_.Line }) -join ' | '
+            if (-not $errLines) { $errLines = (Get-Content win_build.log -Tail 15) -join ' | ' }
+            Write-Host "::error::$errLines"
+            exit 1
+          }
 
       - name: Package Windows Release
         shell: pwsh
