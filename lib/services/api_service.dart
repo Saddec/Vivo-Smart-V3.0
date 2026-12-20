@@ -4,6 +4,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'cloud_mqtt_service.dart';
 
 class ApiService {
   final Dio _dio = Dio();
@@ -11,17 +12,120 @@ class ApiService {
   
   String? _ipAddress;
   String? _sessionToken;
+  CloudMqttService? _cloudService;
   VoidCallback? onUnauthorized;
+
+  bool get isCloudMode => _cloudService != null;
+  CloudMqttService? get cloudService => _cloudService;
 
   ApiService() {
     _dio.options.connectTimeout = const Duration(seconds: 5);
     _dio.options.receiveTimeout = const Duration(seconds: 5);
     _dio.options.headers['ngrok-skip-browser-warning'] = '69420';
     
-    // Add interceptors to automatically inject session token and handle 401 responses
+    // Add interceptors to transparently tunnel API calls via Cloud MQTT when in Cloud Mode,
+    // or inject session token for local LAN HTTP requests.
     _dio.interceptors.add(
       InterceptorsWrapper(
-        onRequest: (options, handler) {
+        onRequest: (options, handler) async {
+          if (_cloudService != null) {
+            final rawPath = options.path;
+            final isEspApi = rawPath.startsWith('/api/') || rawPath == '/radios.json';
+            if (isEspApi) {
+              try {
+                // Build path + queryParameters
+                String fullPath = rawPath;
+                if (options.queryParameters.isNotEmpty) {
+                  final existing = Uri.parse('http://localhost$rawPath');
+                  final merged = <String, String>{...existing.queryParameters};
+                  options.queryParameters.forEach((k, v) {
+                    if (v != null) merged[k] = v.toString();
+                  });
+                  final built = Uri(path: existing.path, queryParameters: merged);
+                  fullPath = built.toString();
+                }
+
+                String? bodyStr;
+                Uint8List? binBody;
+                String ct = options.headers['Content-Type']?.toString() ??
+                    options.contentType ??
+                    'application/x-www-form-urlencoded;charset=UTF-8';
+
+                final data = options.data;
+                if (data is String) {
+                  bodyStr = data;
+                } else if (data is Map) {
+                  bodyStr = data.entries
+                      .map((e) => '${Uri.encodeComponent(e.key.toString())}=${Uri.encodeComponent(e.value.toString())}')
+                      .join('&');
+                } else if (data is Uint8List) {
+                  binBody = data;
+                  ct = 'application/octet-stream';
+                } else if (data is List<int>) {
+                  binBody = Uint8List.fromList(data);
+                  ct = 'application/octet-stream';
+                } else if (data is FormData) {
+                  return handler.reject(
+                    DioException(
+                      requestOptions: options,
+                      error: 'رفع الملفات الكبيرة عبر Multipart غير مدعوم عبر السحابة (استخدم الاتصال المحلي لـ OTA)',
+                      type: DioExceptionType.badResponse,
+                    ),
+                  );
+                }
+
+                final res = await _cloudService!.sendHttpRequest(
+                  method: options.method,
+                  path: fullPath,
+                  contentType: ct,
+                  body: bodyStr,
+                  binaryBody: binBody,
+                );
+
+                dynamic parsed = res.bodyText;
+                if (res.contentType.toLowerCase().contains('json')) {
+                  try {
+                    parsed = jsonDecode(res.bodyText);
+                  } catch (_) {}
+                }
+
+                if (res.statusCode == 401) {
+                  if (onUnauthorized != null) onUnauthorized!();
+                  return handler.reject(
+                    DioException(
+                      requestOptions: options,
+                      response: Response(
+                        requestOptions: options,
+                        statusCode: 401,
+                        data: parsed,
+                      ),
+                      type: DioExceptionType.badResponse,
+                    ),
+                  );
+                }
+
+                return handler.resolve(
+                  Response(
+                    requestOptions: options,
+                    statusCode: res.statusCode,
+                    data: parsed,
+                    headers: Headers.fromMap({
+                      'content-type': [res.contentType],
+                    }),
+                  ),
+                );
+              } catch (e) {
+                return handler.reject(
+                  DioException(
+                    requestOptions: options,
+                    error: e,
+                    type: DioExceptionType.connectionError,
+                  ),
+                );
+              }
+            }
+          }
+
           if (_sessionToken != null && _sessionToken!.isNotEmpty) {
             options.headers['X-Session-Token'] = _sessionToken;
             
@@ -99,8 +203,30 @@ class ApiService {
     }
   }
 
+  // Enable / disable transparent Cloud MQTT transport mode
+  Future<void> enableCloudMode(CloudMqttService service) async {
+    _cloudService = service;
+    _dio.options.baseUrl = 'http://cloud.vivosmart.local';
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('vivo_cloud_mode', true);
+  }
+
+  Future<void> disableCloudMode({bool disconnect = true}) async {
+    final svc = _cloudService;
+    _cloudService = null;
+    if (disconnect && svc != null) {
+      await svc.disconnect();
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('vivo_cloud_mode', false);
+    if (_ipAddress != null && _ipAddress!.isNotEmpty) {
+      _dio.options.baseUrl = _formatBaseUrl(_ipAddress!);
+    }
+  }
+
   // Clear IP and Token on logout
   Future<void> logout() async {
+    await disableCloudMode(disconnect: true);
     await setSessionToken(null);
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('vivo_ip');
@@ -392,19 +518,23 @@ class ApiService {
 
       if (total <= 0) return false;
 
-      // 64KB chunk size matching script.js & ESP32 SPI SD card buffer
-      const chunkSize = 65536;
+      // 64KB chunk size on LAN, or 4KB over Cloud MQTT to respect ESP32 MQTT buffer
+      final chunkSize = isCloudMode ? 4096 : 65536;
       int offset = 0;
       final startTime = DateTime.now();
 
-      final baseUrlStr = _dio.options.baseUrl.isNotEmpty
-          ? _dio.options.baseUrl
-          : (_ipAddress != null ? _formatBaseUrl(_ipAddress!) : '');
+      final baseUrlStr = isCloudMode
+          ? 'http://cloud.vivosmart.local'
+          : (_dio.options.baseUrl.isNotEmpty
+              ? _dio.options.baseUrl
+              : (_ipAddress != null ? _formatBaseUrl(_ipAddress!) : ''));
       if (baseUrlStr.isEmpty) return false;
 
-      client = HttpClient();
-      client.connectionTimeout = const Duration(seconds: 30);
-      client.idleTimeout = const Duration(seconds: 30);
+      if (!isCloudMode) {
+        client = HttpClient();
+        client.connectionTimeout = const Duration(seconds: 30);
+        client.idleTimeout = const Duration(seconds: 30);
+      }
 
       while (offset < total) {
         if (isCancelled?.call() == true) {
@@ -445,35 +575,56 @@ class ApiService {
               queryParams['token'] = _sessionToken!;
             }
 
-            final baseUri = Uri.parse(baseUrlStr);
-            final pathPrefix = baseUri.path.endsWith('/')
-                ? baseUri.path.substring(0, baseUri.path.length - 1)
-                : baseUri.path;
-            final targetUri = baseUri.replace(
-              path: '$pathPrefix/api/files/upload_chunk',
-              queryParameters: queryParams,
-            );
-
-            final request = await client.postUrl(targetUri).timeout(const Duration(seconds: 35));
-            request.headers.set('Content-Type', 'application/octet-stream');
-            if (_sessionToken != null && _sessionToken!.isNotEmpty) {
-              request.headers.set('X-Session-Token', _sessionToken!);
-            }
-            request.contentLength = chunk.length;
-            request.add(chunk);
-
-            final response = await request.close().timeout(const Duration(seconds: 35));
-            final responseBody = await response.transform(utf8.decoder).join();
-
-            if (response.statusCode == 200) {
-              final data = jsonDecode(responseBody);
-              if (data != null && data['ok'] == true) {
-                chunkUploaded = true;
+            if (isCloudMode && _cloudService != null) {
+              final uri = Uri(path: '/api/files/upload_chunk', queryParameters: queryParams);
+              final res = await _cloudService!.sendHttpRequest(
+                method: 'POST',
+                path: uri.toString(),
+                contentType: 'application/octet-stream',
+                binaryBody: chunk,
+                timeout: const Duration(seconds: 25),
+              );
+              if (res.statusCode == 200) {
+                final data = jsonDecode(res.bodyText);
+                if (data != null && data['ok'] == true) {
+                  chunkUploaded = true;
+                } else {
+                  throw Exception(data?['error'] ?? 'write_failed');
+                }
               } else {
-                throw Exception(data?['error'] ?? 'write_failed');
+                throw Exception('HTTP ${res.statusCode}: ${res.bodyText}');
               }
             } else {
-              throw Exception('HTTP ${response.statusCode}: $responseBody');
+              final baseUri = Uri.parse(baseUrlStr);
+              final pathPrefix = baseUri.path.endsWith('/')
+                  ? baseUri.path.substring(0, baseUri.path.length - 1)
+                  : baseUri.path;
+              final targetUri = baseUri.replace(
+                path: '$pathPrefix/api/files/upload_chunk',
+                queryParameters: queryParams,
+              );
+
+              final request = await client!.postUrl(targetUri).timeout(const Duration(seconds: 35));
+              request.headers.set('Content-Type', 'application/octet-stream');
+              if (_sessionToken != null && _sessionToken!.isNotEmpty) {
+                request.headers.set('X-Session-Token', _sessionToken!);
+              }
+              request.contentLength = chunk.length;
+              request.add(chunk);
+
+              final response = await request.close().timeout(const Duration(seconds: 35));
+              final responseBody = await response.transform(utf8.decoder).join();
+
+              if (response.statusCode == 200) {
+                final data = jsonDecode(responseBody);
+                if (data != null && data['ok'] == true) {
+                  chunkUploaded = true;
+                } else {
+                  throw Exception(data?['error'] ?? 'write_failed');
+                }
+              } else {
+                throw Exception('HTTP ${response.statusCode}: $responseBody');
+              }
             }
           } catch (e) {
             retries++;

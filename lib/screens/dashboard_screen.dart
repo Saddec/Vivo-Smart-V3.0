@@ -1203,8 +1203,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                         ),
                         child: Center(
                           child: Icon(
-                            status.isWifiConnected ? Icons.wifi : Icons.wifi_off,
-                            color: status.isWifiConnected
+                            connection.isCloudMode
+                                ? Icons.cloud_done
+                                : (status.isWifiConnected ? Icons.wifi : Icons.wifi_off),
+                            color: (connection.isCloudMode || status.isWifiConnected)
                                 ? const Color(0xFF2ECC71)
                                 : const Color(0xFFE74C3C),
                             size: 16,
@@ -1226,7 +1228,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                   actions: [
                     IconButton(
                       tooltip: 'التحكم السحابي عن بُعد (Cloud MQTT)',
-                      icon: const Icon(Icons.cloud_outlined, color: Color(0xFF00F2FE)),
+                      icon: Icon(
+                        connection.isCloudMode ? Icons.cloud_done : Icons.cloud_outlined,
+                        color: connection.isCloudMode ? const Color(0xFF2ECC71) : const Color(0xFF00F2FE),
+                      ),
                       onPressed: () {
                         Navigator.of(context).push(
                           MaterialPageRoute(builder: (_) => const CloudRemoteScreen()),
@@ -1240,18 +1245,32 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                         child: Container(
                           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                           decoration: BoxDecoration(
-                            color: const Color(0x7316132C),
+                            color: connection.isCloudMode
+                                ? const Color(0x3300F2FE)
+                                : const Color(0x7316132C),
                             borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: Colors.white.withOpacity(0.08)),
+                            border: Border.all(
+                              color: connection.isCloudMode
+                                  ? const Color(0x8800F2FE)
+                                  : Colors.white.withOpacity(0.08),
+                            ),
                           ),
                           child: Center(
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                const Icon(Icons.devices, color: Color(0xFFADCCFF), size: 14),
+                                Icon(
+                                  connection.isCloudMode ? Icons.cloud : Icons.devices,
+                                  color: connection.isCloudMode
+                                      ? const Color(0xFF00F2FE)
+                                      : const Color(0xFFADCCFF),
+                                  size: 14,
+                                ),
                                 const SizedBox(width: 4),
                                 Text(
-                                  ref.watch(deviceNicknamesProvider)[connection.ip] ?? connection.ip ?? '',
+                                  connection.isCloudMode
+                                      ? 'سحابي: ${connection.cloudDeviceId ?? ''}'
+                                      : (ref.watch(deviceNicknamesProvider)[connection.ip] ?? connection.ip ?? ''),
                                   style: GoogleFonts.cairo(
                                     color: Colors.white,
                                     fontSize: 12,

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_service.dart';
+import '../services/cloud_mqtt_service.dart';
 import '../services/notification_service.dart';
 
 // Provider for ApiService
@@ -25,6 +26,8 @@ class ConnectionStateModel {
   final bool isConnecting;
   final bool isConnected;
   final bool isLoggedIn;
+  final bool isCloudMode;
+  final String? cloudDeviceId;
   final String? error;
 
   ConnectionStateModel({
@@ -32,6 +35,8 @@ class ConnectionStateModel {
     this.isConnecting = false,
     this.isConnected = false,
     this.isLoggedIn = false,
+    this.isCloudMode = false,
+    this.cloudDeviceId,
     this.error,
   });
 
@@ -40,6 +45,8 @@ class ConnectionStateModel {
     bool? isConnecting,
     bool? isConnected,
     bool? isLoggedIn,
+    bool? isCloudMode,
+    String? cloudDeviceId,
     String? error,
   }) {
     return ConnectionStateModel(
@@ -47,6 +54,8 @@ class ConnectionStateModel {
       isConnecting: isConnecting ?? this.isConnecting,
       isConnected: isConnected ?? this.isConnected,
       isLoggedIn: isLoggedIn ?? this.isLoggedIn,
+      isCloudMode: isCloudMode ?? this.isCloudMode,
+      cloudDeviceId: cloudDeviceId ?? this.cloudDeviceId,
       error: error, // If error is not passed, it resets to null
     );
   }
@@ -66,7 +75,19 @@ class ConnectionStateNotifier extends StateNotifier<ConnectionStateModel> {
   Future<void> _loadSavedSession() async {
     state = state.copyWith(isConnecting: true);
     await _api.init();
-    
+
+    final prefs = await SharedPreferences.getInstance();
+    final wasCloud = prefs.getBool('vivo_cloud_mode') ?? false;
+    if (wasCloud) {
+      final savedCloud = await CloudMqttService().loadSavedConfig();
+      if (savedCloud != null && savedCloud.isValid) {
+        final res = await loginViaCloud(savedCloud);
+        if (res['ok'] == true) return;
+      }
+      state = ConnectionStateModel();
+      return;
+    }
+
     if (_api.ipAddress != null && _api.sessionToken != null) {
       // Verify connection
       final isAlive = await _api.checkConnection(_api.ipAddress!);
@@ -89,6 +110,67 @@ class ConnectionStateNotifier extends StateNotifier<ConnectionStateModel> {
       }
     } else {
       state = ConnectionStateModel();
+    }
+  }
+
+  // Connect & login via Cloud MQTT using full HTTP-over-MQTT bridge
+  Future<Map<String, dynamic>> loginViaCloud(CloudMqttConfig cfg) async {
+    state = state.copyWith(isConnecting: true, error: null);
+    _ref.read(statusPollingProvider.notifier).stopPolling();
+    await _api.disableCloudMode(disconnect: true);
+
+    final svc = CloudMqttService();
+    try {
+      await svc.connect(cfg);
+      final statusRes = await svc.sendHttpRequest(
+        method: 'GET',
+        path: '/api/status?active=1',
+        timeout: const Duration(seconds: 12),
+      );
+      if (statusRes.statusCode == 401) {
+        await svc.disconnect();
+        state = state.copyWith(isConnecting: false, isConnected: false, isLoggedIn: false);
+        return {'ok': false, 'error': 'كلمة مرور جهاز Vivo Smart غير صحيحة'};
+      }
+      if (statusRes.statusCode != 200) {
+        await svc.disconnect();
+        state = state.copyWith(isConnecting: false, isConnected: false, isLoggedIn: false);
+        return {'ok': false, 'error': 'استجابة غير متوقعة من الجهاز (${statusRes.statusCode})'};
+      }
+
+      await svc.saveConfig(cfg);
+      await _api.enableCloudMode(svc);
+
+      state = ConnectionStateModel(
+        ip: 'cloud:${cfg.deviceId}',
+        isConnected: true,
+        isLoggedIn: true,
+        isCloudMode: true,
+        cloudDeviceId: cfg.deviceId,
+      );
+      _ref.read(statusPollingProvider.notifier).startPolling();
+      return {'ok': true};
+    } catch (e) {
+      await svc.disconnect();
+      final raw = e.toString().replaceFirst('Exception: ', '');
+      String msg;
+      if (raw.contains('unknown_action')) {
+        msg = 'يرجى تحديث فيرموير الـ ESP أولاً (firmware.bin) لتفعيل التحكم الكامل عبر السحابة';
+      } else if (raw.contains('invalid_password')) {
+        msg = 'كلمة مرور جهاز Vivo Smart غير صحيحة';
+      } else if (raw.contains('TimeoutException')) {
+        msg = 'انتهت مهلة انتظار رد الجهاز — تأكد أن الـ ESP متصل بالسحابة ومعرّف الجهاز صحيح';
+      } else {
+        msg = 'تعذر الاتصال بالسحابة: $raw';
+      }
+      state = state.copyWith(
+        isConnecting: false,
+        isConnected: false,
+        isLoggedIn: false,
+        isCloudMode: false,
+        error: msg,
+      );
+      return {'ok': false, 'error': msg};
     }
   }
 
@@ -246,6 +328,7 @@ class StatusPollingNotifier extends StateNotifier<DeviceStatusModel> {
   ApiService get _api => _ref.read(apiServiceProvider);
 
   bool _isPaused = false;
+  bool _isPollingStatus = false;
 
   void pausePolling() {
     _isPaused = true;
@@ -258,12 +341,14 @@ class StatusPollingNotifier extends StateNotifier<DeviceStatusModel> {
 
   void startPolling() {
     _isPaused = false;
+    _isPollingStatus = false;
     _pollingTimer?.cancel();
     // Poll immediately
     pollStatus();
     
-    // Poll status every 3 seconds
-    _pollingTimer = Timer.periodic(const Duration(seconds: 3), (timer) {
+    // Poll status every 3s on LAN, or every 5s over Cloud MQTT to stay snappy & light
+    final interval = Duration(seconds: _api.isCloudMode ? 5 : 3);
+    _pollingTimer = Timer.periodic(interval, (timer) {
       pollStatus();
     });
 
@@ -276,6 +361,7 @@ class StatusPollingNotifier extends StateNotifier<DeviceStatusModel> {
 
   void stopPolling() {
     _isPaused = false;
+    _isPollingStatus = false;
     _pollTickCount = 0;
     _pollingTimer?.cancel();
     _countdownTimer?.cancel();
@@ -284,7 +370,8 @@ class StatusPollingNotifier extends StateNotifier<DeviceStatusModel> {
   }
 
   Future<void> pollStatus() async {
-    if (_isPaused) return;
+    if (_isPaused || _isPollingStatus) return;
+    _isPollingStatus = true;
     final statusFuture = _api.getStatus(isUserActive: true);
     final clockFuture = _api.getClock();
     final prayersFuture = _api.getPrayerTimes();
@@ -386,20 +473,24 @@ class StatusPollingNotifier extends StateNotifier<DeviceStatusModel> {
       }
     } catch (e) {
       debugPrint('Error during polling: $e');
+    } finally {
+      _isPollingStatus = false;
     }
   }
 
   Future<void> _pollLiveDeviceEvents() async {
     if (_isPollingLogs || _isPaused) return;
-    final ip = _api.ipAddress;
-    if (ip == null || ip.isEmpty) return;
+    final deviceKey = _api.isCloudMode
+        ? (_ref.read(connectionStateProvider).ip ?? 'cloud')
+        : _api.ipAddress;
+    if (deviceKey == null || deviceKey.isEmpty) return;
     _isPollingLogs = true;
     try {
       final logs = await _api.getSystemLogs(limit: 25);
       if (logs.isNotEmpty) {
         final gpioModel = _ref.read(gpioProvider).valueOrNull;
         await NotificationService.instance.processDeviceLogs(
-          deviceIp: ip,
+          deviceIp: deviceKey,
           logs: logs,
           gpioMappings: gpioModel?.mappings,
         );

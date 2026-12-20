@@ -2,9 +2,32 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+class CloudHttpResponse {
+  final int statusCode;
+  final String contentType;
+  final Uint8List bodyBytes;
+
+  const CloudHttpResponse({
+    required this.statusCode,
+    required this.contentType,
+    required this.bodyBytes,
+  });
+
+  String get bodyText => utf8.decode(bodyBytes, allowMalformed: true);
+}
+
+class _HttpChunkCollector {
+  final Completer<CloudHttpResponse> completer = Completer<CloudHttpResponse>();
+  final Map<int, Uint8List> parts = {};
+  int statusCode = 200;
+  String contentType = 'application/json';
+  int totalChunks = 0;
+}
 
 class CloudMqttConfig {
   final String host;
@@ -52,6 +75,7 @@ class CloudMqttService {
   CloudMqttConfig? _config;
   Completer<void>? _connackCompleter;
   final Map<String, Completer<Map<String, dynamic>>> _pending = {};
+  final Map<String, _HttpChunkCollector> _httpPending = {};
 
   final _stateController = StreamController<Map<String, dynamic>>.broadcast();
   final _availabilityController = StreamController<bool>.broadcast();
@@ -211,6 +235,12 @@ class CloudMqttService {
       if (!c.isCompleted) c.completeError(Exception('انقطع الاتصال بالسحابة'));
     }
     _pending.clear();
+    for (final hc in _httpPending.values) {
+      if (!hc.completer.isCompleted) {
+        hc.completer.completeError(Exception('انقطع الاتصال بالسحابة'));
+      }
+    }
+    _httpPending.clear();
 
     if (!_manualDisconnect && _config != null) {
       _reconnectTimer?.cancel();
@@ -247,6 +277,12 @@ class CloudMqttService {
       if (!c.isCompleted) c.completeError(Exception('disconnected'));
     }
     _pending.clear();
+    for (final hc in _httpPending.values) {
+      if (!hc.completer.isCompleted) {
+        hc.completer.completeError(Exception('disconnected'));
+      }
+    }
+    _httpPending.clear();
     if (clearConfig) {
       _config = null;
       lastState = null;
@@ -282,6 +318,42 @@ class CloudMqttService {
       throw Exception(resp['error'] ?? 'فشل تنفيذ الأمر');
     } finally {
       _pending.remove(reqId);
+    }
+  }
+
+  Future<CloudHttpResponse> sendHttpRequest({
+    required String method,
+    required String path,
+    String? contentType,
+    String? body,
+    Uint8List? binaryBody,
+    Duration timeout = const Duration(seconds: 18),
+  }) async {
+    if (!_brokerConnected || _socket == null || _config == null) {
+      throw Exception('غير متصل بالسحابة');
+    }
+    final reqId = 'h${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}${Random().nextInt(9999)}';
+    final payload = <String, dynamic>{
+      'id': reqId,
+      'action': 'http',
+      'pass': _config!.devicePassword,
+      'method': method.toUpperCase(),
+      'path': path,
+      if (contentType != null && contentType.isNotEmpty) 'ct': contentType,
+      if (binaryBody != null && binaryBody.isNotEmpty)
+        'b64': base64Encode(binaryBody)
+      else if (body != null && body.isNotEmpty)
+        'body': body,
+    };
+
+    final collector = _HttpChunkCollector();
+    _httpPending[reqId] = collector;
+    _publish('$_prefix/cmd', jsonEncode(payload), qos: 1);
+
+    try {
+      return await collector.completer.future.timeout(timeout);
+    } finally {
+      _httpPending.remove(reqId);
     }
   }
 
@@ -449,6 +521,53 @@ class CloudMqttService {
       try {
         final map = jsonDecode(text) as Map<String, dynamic>;
         final id = map['id']?.toString();
+        if (id != null && _httpPending.containsKey(id)) {
+          final collector = _httpPending[id]!;
+          if (map['ok'] != true) {
+            _httpPending.remove(id);
+            final errStr = map['error']?.toString() ?? 'http_proxy_error';
+            final status = (map['status'] as num?)?.toInt() ?? (errStr == 'invalid_password' ? 401 : 502);
+            if (status == 401) {
+              if (!collector.completer.isCompleted) {
+                collector.completer.complete(CloudHttpResponse(
+                  statusCode: 401,
+                  contentType: 'application/json',
+                  bodyBytes: Uint8List.fromList(utf8.encode('{"ok":false,"error":"unauthorized"}')),
+                ));
+              }
+            } else if (!collector.completer.isCompleted) {
+              collector.completer.completeError(Exception(errStr));
+            }
+            return;
+          }
+
+          collector.statusCode = (map['status'] as num?)?.toInt() ?? 200;
+          collector.contentType = map['ct']?.toString() ?? 'application/json';
+          final seq = (map['seq'] as num?)?.toInt() ?? 0;
+          final total = (map['total'] as num?)?.toInt() ?? 1;
+          collector.totalChunks = total;
+          final b64 = map['b64']?.toString() ?? '';
+          collector.parts[seq] = b64.isEmpty ? Uint8List(0) : base64Decode(b64);
+
+          if (collector.parts.length >= collector.totalChunks) {
+            _httpPending.remove(id);
+            final builder = BytesBuilder(copy: false);
+            for (int i = 0; i < collector.totalChunks; i++) {
+              final part = collector.parts[i];
+              if (part != null && part.isNotEmpty) {
+                builder.add(part);
+              }
+            }
+            if (!collector.completer.isCompleted) {
+              collector.completer.complete(CloudHttpResponse(
+                statusCode: collector.statusCode,
+                contentType: collector.contentType,
+                bodyBytes: builder.takeBytes(),
+              ));
+            }
+          }
+          return;
+        }
         if (id != null && _pending.containsKey(id)) {
           final c = _pending.remove(id)!;
           if (!c.isCompleted) c.complete(map);
