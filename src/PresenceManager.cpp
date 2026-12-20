@@ -461,7 +461,7 @@ bool addOrUpdatePresenceDevice(int id, const char* name, const char* mac, const 
     }
 
     dev.state = PRESENCE_PRESENT; // Start as present to prevent accidental immediate firing
-    dev.lastTriggerTime = millis();
+    dev.lastTriggerTime = 0; // Do not start cooldown until an actual welcome plays
     dev.lastSeenTime = millis();
     dev.lastKeepAliveTime = 0;
     dev.verifyFailCount = 0;
@@ -774,84 +774,106 @@ String scanNetworkDevicesJson(bool stopWhenAllTrackedFound) {
         list.push_back(gwDev);
     }
 
-    // 3. Subnet scan (gentle batches of 4 to avoid evicting gateway/clients from 10-slot lwIP ARP table)
+    // 3. Gentle ARP subnet scan that respects lwIP's 10-slot ARP table & sleeping phones' DTIM latency (150-350ms).
+    //    Scan hot DHCP range (.1..64) FIRST with 2 ARP bursts + 260ms settle per batch of 4 IPs,
+    //    then scan .65..254 only if needed (or for full UI scan).
     if (myIp != IPAddress(0,0,0,0)) {
-        WiFiUDP udp;
-        if (udp.begin(0)) {
-            std::vector<SafeArpEntry> arpSnap;
+        std::vector<SafeArpEntry> arpSnap;
+        auto collectArpIntoList = [&]() {
+            safeArpSnapshot(arpSnap);
+            for (const auto& entry : arpSnap) {
+                ip4_addr_t eIp;
+                eIp.addr = entry.ip;
+                char dIp[16];
+                snprintf(dIp, sizeof(dIp), "%d.%d.%d.%d",
+                         ip4_addr1(&eIp), ip4_addr2(&eIp), ip4_addr3(&eIp), ip4_addr4(&eIp));
+                char dMac[18];
+                snprintf(dMac, sizeof(dMac), "%02x:%02x:%02x:%02x:%02x:%02x",
+                         entry.mac[0], entry.mac[1], entry.mac[2],
+                         entry.mac[3], entry.mac[4], entry.mac[5]);
+                String sMac = String(dMac);
+                sMac.toLowerCase();
+                String sIp = String(dIp);
+
+                bool exists = false;
+                for (auto& item : list) {
+                    if (item.mac.equalsIgnoreCase(sMac) || item.ip.equalsIgnoreCase(sIp)) {
+                        if (item.mac.length() == 0) item.mac = sMac;
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists && sIp != myIp.toString()) {
+                    DiscoveredNetworkDevice dev;
+                    dev.ip = sIp;
+                    dev.mac = sMac;
+                    dev.name = getDeviceVendorName(entry.mac);
+                    dev.type = "sta";
+                    list.push_back(dev);
+                }
+            }
+        };
+
+        auto allTrackedFound = [&]() -> bool {
+            if (!stopWhenAllTrackedFound || targetMacs.empty()) return false;
+            for (const auto& tm : targetMacs) {
+                bool foundThis = false;
+                for (const auto& item : list) {
+                    if (item.mac.equalsIgnoreCase(tm)) {
+                        foundThis = true;
+                        break;
+                    }
+                }
+                if (!foundThis) return false;
+            }
+            return true;
+        };
+
+        // Snapshot any entries already warm in ARP table before sweeping
+        collectArpIntoList();
+
+        if (!allTrackedFound()) {
+            WiFiUDP udp;
+            bool udpOk = udp.begin(0);
             int batchNum = 0;
+
             for (int i = 1; i <= 254; i += 4) {
                 if (WiFi.status() != WL_CONNECTED) break;
                 int endBatch = (i + 3 <= 254) ? (i + 3) : 254;
+                bool isHotRange = (i <= 64);
+
+                // Burst 1: direct ARP request + lightweight UDP probe (wakes sleeping Android/Honor/iOS phones)
                 for (int h = i; h <= endBatch; h++) {
                     IPAddress pingIp(myIp[0], myIp[1], myIp[2], h);
                     if (pingIp == myIp) continue;
-                    udp.beginPacket(pingIp, 9);
-                    udp.write(0);
-                    udp.endPacket();
+                    safeArpSendRequest(pingIp);
+                    if (udpOk) {
+                        udp.beginPacket(pingIp, 5353);
+                        udp.write(0);
+                        udp.endPacket();
+                    }
                 }
-                // Keep gateway ARP entry warm every 8 batches so router/browser traffic never stalls
+                vTaskDelay(pdMS_TO_TICKS(isHotRange ? 110 : 85));
+                collectArpIntoList();
+                if (allTrackedFound()) break;
+
+                // Burst 2: second ARP request catches phones waking up on the next DTIM beacon (~100-300ms)
+                for (int h = i; h <= endBatch; h++) {
+                    IPAddress pingIp(myIp[0], myIp[1], myIp[2], h);
+                    if (pingIp == myIp) continue;
+                    safeArpSendRequest(pingIp);
+                }
+                vTaskDelay(pdMS_TO_TICKS(isHotRange ? 170 : 120));
+                collectArpIntoList();
+                if (allTrackedFound()) break;
+
+                // Keep gateway ARP entry warm every 6 batches so router/Cloud MQTT traffic never stalls
                 batchNum++;
-                if ((batchNum % 8 == 0) && gwIp != IPAddress(0,0,0,0) && gwIp != myIp) {
-                    udp.beginPacket(gwIp, 9);
-                    udp.write(0);
-                    udp.endPacket();
-                }
-                vTaskDelay(pdMS_TO_TICKS(45));
-
-                safeArpSnapshot(arpSnap);
-                for (const auto& entry : arpSnap) {
-                    ip4_addr_t eIp;
-                    eIp.addr = entry.ip;
-                    char dIp[16];
-                    snprintf(dIp, sizeof(dIp), "%d.%d.%d.%d",
-                             ip4_addr1(&eIp), ip4_addr2(&eIp), ip4_addr3(&eIp), ip4_addr4(&eIp));
-                    char dMac[18];
-                    snprintf(dMac, sizeof(dMac), "%02x:%02x:%02x:%02x:%02x:%02x",
-                             entry.mac[0], entry.mac[1], entry.mac[2],
-                             entry.mac[3], entry.mac[4], entry.mac[5]);
-                    String sMac = String(dMac);
-                    sMac.toLowerCase();
-                    String sIp = String(dIp);
-
-                    bool exists = false;
-                    for (auto& item : list) {
-                        if (item.mac.equalsIgnoreCase(sMac) || item.ip.equalsIgnoreCase(sIp)) {
-                            if (item.mac.length() == 0) item.mac = sMac;
-                            exists = true;
-                            break;
-                        }
-                    }
-                    if (!exists && sIp != myIp.toString()) {
-                        DiscoveredNetworkDevice dev;
-                        dev.ip = sIp;
-                        dev.mac = sMac;
-                        dev.name = getDeviceVendorName(entry.mac);
-                        dev.type = "sta";
-                        list.push_back(dev);
-                    }
-                }
-
-                // Early exit during background Presence sweep once all tracked devices are found
-                if (stopWhenAllTrackedFound && !targetMacs.empty()) {
-                    bool allFound = true;
-                    for (const auto& tm : targetMacs) {
-                        bool foundThis = false;
-                        for (const auto& item : list) {
-                            if (item.mac.equalsIgnoreCase(tm)) {
-                                foundThis = true;
-                                break;
-                            }
-                        }
-                        if (!foundThis) {
-                            allFound = false;
-                            break;
-                        }
-                    }
-                    if (allFound) break;
+                if ((batchNum % 6 == 0) && gwIp != IPAddress(0,0,0,0) && gwIp != myIp) {
+                    safeArpSendRequest(gwIp);
                 }
             }
-            udp.stop();
+            if (udpOk) udp.stop();
             refreshGatewayArpQuick();
         }
     }
@@ -886,22 +908,27 @@ String scanNetworkDevicesJson(bool stopWhenAllTrackedFound) {
     }
 
     // Update lastIp, lastSeenTime & netScanMatchedAt on any tracked PresenceDevice discovered on the LAN
-    // so updatePresenceManager() immediately treats it as PRESENT even if the phone enters Wi-Fi sleep right after
+    // and persist any newly discovered IP immediately so reboot/wakeup probes work instantly.
     unsigned long scanNow = millis();
+    bool ipUpdated = false;
     lockPresence();
     for (uint8_t d = 0; d < currentConfig.deviceCount; d++) {
         if (!currentConfig.devices[d].enabled || strlen(currentConfig.devices[d].mac) == 0) continue;
         for (const auto& dev : list) {
             if (dev.mac.equalsIgnoreCase(currentConfig.devices[d].mac)) {
-                if (dev.ip.length() > 0) {
+                if (dev.ip.length() > 0 && strncmp(currentConfig.devices[d].lastIp, dev.ip.c_str(), sizeof(currentConfig.devices[d].lastIp)) != 0) {
                     strncpy(currentConfig.devices[d].lastIp, dev.ip.c_str(), sizeof(currentConfig.devices[d].lastIp) - 1);
                     currentConfig.devices[d].lastIp[sizeof(currentConfig.devices[d].lastIp) - 1] = '\0';
+                    ipUpdated = true;
                 }
                 currentConfig.devices[d].lastSeenTime = scanNow;
                 netScanMatchedAt[d] = scanNow;
                 break;
             }
         }
+    }
+    if (ipUpdated) {
+        savePresenceConfigInternal();
     }
     unlockPresence();
 
@@ -1167,12 +1194,10 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
                 IPAddress foundIp(ip4_addr1(&eIp), ip4_addr2(&eIp), ip4_addr3(&eIp), ip4_addr4(&eIp));
                 gatewayHintFlags[d] = (foundIp == gw) ? 1 : 0;
 
-                // CRITICAL: Actively send a unicast L3/L4 keep-alive every 90s BEFORE lwIP's 300s ARP_MAXAGE expires!
-                // This keeps the ARP entry actively used so lwIP triggers UNICAST ARP renewal directly to the phone's MAC
-                // (waking sleeping phones via router TIM instead of silently evicting ARP at 5 minutes and falling back to broadcast ARP).
+                // Actively send a unicast L3/L4 keep-alive every 60s BEFORE lwIP's 300s ARP_MAXAGE expires!
                 if (foundIp != gw && foundIp != myIp &&
-                    (cfg.devices[d].lastKeepAliveTime == 0 || (now - cfg.devices[d].lastKeepAliveTime >= 90000UL))) {
-                    probeHostActiveL3L4(foundIp, 62078, 220);
+                    (cfg.devices[d].lastKeepAliveTime == 0 || (now - cfg.devices[d].lastKeepAliveTime >= 60000UL))) {
+                    probeHostActiveL3L4(foundIp, 62078, 260);
                     lockPresence();
                     if (d < currentConfig.deviceCount && strcasecmp(currentConfig.devices[d].mac, cfg.devices[d].mac) == 0) {
                         currentConfig.devices[d].lastKeepAliveTime = millis();
@@ -1195,7 +1220,7 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
                 if (tip.fromString(resolvedIps[d]) && tip != IPAddress(0,0,0,0) && tip != myIp) {
                     anyToProbe = true;
                     safeArpSendRequest(tip);
-                    bool l3l4Alive = probeHostActiveL3L4(tip, probePorts[attempt], 360);
+                    bool l3l4Alive = probeHostActiveL3L4(tip, probePorts[attempt], 450);
 
                     uint8_t macOut[6];
                     if (safeArpFindMac(tip, macOut)) {
@@ -1255,9 +1280,9 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
         }
     }
 
-    // Trigger background NetScan whenever audio is idle (runs gently in Core-0 background task so Web UI stays responsive)
+    // Trigger background NetScan whenever audio is idle (every 45s when any device is away/unmapped)
     if (needSweep && audioManager.getState() == AUDIO_IDLE &&
-        myIp != IPAddress(0,0,0,0) && (lastSubnetSweepTime == 0 || (now - lastSubnetSweepTime >= 90000UL))) {
+        myIp != IPAddress(0,0,0,0) && (lastSubnetSweepTime == 0 || (now - lastSubnetSweepTime >= 45000UL))) {
         lastSubnetSweepTime = now;
         triggerNetworkScanAsync(true);
     }
@@ -1401,10 +1426,9 @@ void updatePresenceManager() {
                 unsigned long cooldownMs = cfg.cooldownMinutes * 60000UL;
                 bool cooldownExpired = (dev.lastTriggerTime == 0) || (postScanNow - dev.lastTriggerTime >= cooldownMs);
                 bool inQuiet = isCurrentTimeInQuietHours(cfg);
-                // Anti-bounce protection:
-                // - Gateway/hotspot devices disconnect cleanly -> 15s anti-bounce
-                // - LAN phones (Android/Honor/iOS) can sleep briefly -> require >= 90s confirmed AWAY
-                unsigned long minAwayMs = dev.isGateway ? 15000UL : 90000UL;
+                // Anti-bounce protection (compact so user's configured vacateMinutes is respected):
+                // We already waited vacateMinutes + 30s verification before entering AWAY.
+                unsigned long minAwayMs = dev.isGateway ? 10000UL : 20000UL;
                 bool minAwaySatisfied = (dev.awaySinceTime == 0) || (postScanNow - dev.awaySinceTime >= minAwayMs);
 
                 if (cooldownExpired && !inQuiet && minAwaySatisfied && !welcomeTriggeredThisLoop) {
@@ -1424,6 +1448,8 @@ void updatePresenceManager() {
                         welcomeTriggeredThisLoop = true;
                     }
                 } else {
+                    const char* reason = inQuiet ? "quiet_hours" : (!cooldownExpired ? "cooldown" : (!minAwaySatisfied ? "anti_bounce" : "another_welcome_played"));
+                    LOG_SYS("PRESENCE", "Device %s arrived (state->PRESENT), welcome skipped: %s", dev.name, reason);
                     dev.state = PRESENCE_PRESENT;
                 }
             }
@@ -1440,11 +1466,11 @@ void updatePresenceManager() {
             unsigned long vacateMs = effVacateMins * 60000UL;
             if (dev.lastSeenTime > 0 && (postScanNow - dev.lastSeenTime >= vacateMs)) {
                 if (dev.state != PRESENCE_AWAY) {
-                    // Pre-Departure Deep Verification for non-gateway LAN phones:
-                    // Require 4 consecutive failed deep-probe cycles (~60s extra) + a background subnet sweep
-                    // before declaring AWAY, preventing false departures caused by phone Wi-Fi Doze sleep.
+                    // Pre-Departure Verification for non-gateway LAN phones:
+                    // Require 2 consecutive failed deep-probe cycles (~30s extra) + a background subnet sweep
+                    // before declaring AWAY (protects against Wi-Fi Doze sleep without over-inflating vacateMinutes).
                     if (!dev.isGateway) {
-                        if (dev.verifyFailCount < 4) {
+                        if (dev.verifyFailCount < 2) {
                             dev.verifyFailCount++;
                             if (dev.verifyFailCount == 1) {
                                 triggerPreVacateSweep = true;
