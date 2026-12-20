@@ -55,6 +55,21 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Ensure Visual Studio C++ ATL component
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -property installationPath
+          Write-Host "VS Path: $vsPath"
+          $atl = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Recurse -Filter "atlbase.h" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $atl) {
+            Write-Host "ATL not found — installing Microsoft.VisualStudio.Component.VC.ATL..."
+            $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+            Start-Process -FilePath $installer -ArgumentList "modify", "--installPath", "`"$vsPath`"", "--add", "Microsoft.VisualStudio.Component.VC.ATL", "--quiet", "--norestart", "--nocache" -Wait -NoNewWindow
+          } else {
+            Write-Host "ATL already installed: $($atl.FullName)"
+          }
+
       - name: Enable Windows desktop
         run: flutter config --enable-windows-desktop
 
@@ -68,6 +83,9 @@ jobs:
         shell: pwsh
         run: |
           $rel = "build\windows\x64\runner\Release"
+          if (Test-Path "$rel\vivo_smart_app.exe") {
+            Copy-Item "$rel\vivo_smart_app.exe" "$rel\VivoSmart.exe" -Force
+          }
           foreach ($dll in @("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
             $src = Join-Path "$env:WINDIR\System32" $dll
             if (Test-Path $src) { Copy-Item $src -Destination $rel -Force }
