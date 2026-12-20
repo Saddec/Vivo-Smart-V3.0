@@ -1173,124 +1173,161 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                 child: AppBar(
                   backgroundColor: Colors.transparent,
                   elevation: 0,
-                  titleSpacing: 16,
-                  title: Row(
-                    children: [
-                      Container(
-                        width: 32,
-                        height: 32,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: status.isWifiConnected
-                              ? const Color(0x262ECC71) // Green with 15% opacity (rgba(46,204,113,0.15))
-                              : const Color(0x26E74C3C), // Red with 15% opacity (rgba(231,76,60,0.15))
-                          border: Border.all(
-                            color: status.isWifiConnected
-                                ? const Color(0x4D2ECC71) // Green with 30% opacity
-                                : const Color(0x4DE74C3C), // Red with 30% opacity
-                            width: 1.2,
-                          ),
-                          boxShadow: [
-                            BoxShadow(
-                              color: (status.isWifiConnected
-                                      ? const Color(0xFF2ECC71)
-                                      : const Color(0xFFE74C3C))
-                                  .withOpacity(0.2),
-                              blurRadius: 8,
-                              spreadRadius: 1,
+                  titleSpacing: MediaQuery.of(context).size.width < 520 ? 10 : 16,
+                  title: Builder(
+                    builder: (ctx) {
+                      final isCompact = MediaQuery.of(ctx).size.width < 520;
+                      return Row(
+                        children: [
+                          Container(
+                            width: isCompact ? 28 : 32,
+                            height: isCompact ? 28 : 32,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: (connection.isCloudMode || status.isWifiConnected)
+                                  ? const Color(0x262ECC71)
+                                  : const Color(0x26E74C3C),
+                              border: Border.all(
+                                color: (connection.isCloudMode || status.isWifiConnected)
+                                    ? const Color(0x4D2ECC71)
+                                    : const Color(0x4DE74C3C),
+                                width: 1.2,
+                              ),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: ((connection.isCloudMode || status.isWifiConnected)
+                                          ? const Color(0xFF2ECC71)
+                                          : const Color(0xFFE74C3C))
+                                      .withOpacity(0.2),
+                                  blurRadius: 8,
+                                  spreadRadius: 1,
+                                ),
+                              ],
                             ),
-                          ],
-                        ),
-                        child: Center(
-                          child: Icon(
-                            connection.isCloudMode
-                                ? Icons.cloud_done
-                                : (status.isWifiConnected ? Icons.wifi : Icons.wifi_off),
-                            color: (connection.isCloudMode || status.isWifiConnected)
-                                ? const Color(0xFF2ECC71)
-                                : const Color(0xFFE74C3C),
-                            size: 16,
+                            child: Center(
+                              child: Icon(
+                                connection.isCloudMode
+                                    ? Icons.cloud_done
+                                    : (status.isWifiConnected ? Icons.wifi : Icons.wifi_off),
+                                color: (connection.isCloudMode || status.isWifiConnected)
+                                    ? const Color(0xFF2ECC71)
+                                    : const Color(0xFFE74C3C),
+                                size: isCompact ? 15 : 16,
+                              ),
+                            ),
                           ),
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Text(
-                        'VIVO SMART',
-                        style: GoogleFonts.cairo(
-                          fontWeight: FontWeight.w900,
-                          fontSize: 18,
-                          letterSpacing: 1,
-                          color: Colors.white,
-                        ),
-                      ),
-                    ],
+                          SizedBox(width: isCompact ? 8 : 12),
+                          Flexible(
+                            child: Text(
+                              'VIVO SMART',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: GoogleFonts.cairo(
+                                fontWeight: FontWeight.w900,
+                                fontSize: isCompact ? 14.5 : 18,
+                                letterSpacing: isCompact ? 0.4 : 1,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ),
+                        ],
+                      );
+                    },
                   ),
                   actions: [
-                    IconButton(
-                      tooltip: 'التحكم السحابي عن بُعد (Cloud MQTT)',
-                      icon: Icon(
-                        connection.isCloudMode ? Icons.cloud_done : Icons.cloud_outlined,
-                        color: connection.isCloudMode ? const Color(0xFF2ECC71) : const Color(0xFF00F2FE),
-                      ),
-                      onPressed: () {
-                        Navigator.of(context).push(
-                          MaterialPageRoute(builder: (_) => const CloudRemoteScreen()),
+                    Builder(
+                      builder: (ctx) {
+                        final isCompact = MediaQuery.of(ctx).size.width < 520;
+                        final rawLabel = connection.isCloudMode
+                            ? (isCompact
+                                ? (connection.cloudDeviceId ?? 'سحابي')
+                                : 'سحابي: ${connection.cloudDeviceId ?? ''}')
+                            : (ref.watch(deviceNicknamesProvider)[connection.ip] ?? connection.ip ?? '');
+                        return Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IconButton(
+                              tooltip: 'التحكم السحابي عن بُعد (Cloud MQTT)',
+                              visualDensity: isCompact ? VisualDensity.compact : VisualDensity.standard,
+                              padding: EdgeInsets.symmetric(horizontal: isCompact ? 4 : 8),
+                              constraints: BoxConstraints(minWidth: isCompact ? 34 : 44, minHeight: 36),
+                              icon: Icon(
+                                connection.isCloudMode ? Icons.cloud_done : Icons.cloud_outlined,
+                                color: connection.isCloudMode ? const Color(0xFF2ECC71) : const Color(0xFF00F2FE),
+                                size: isCompact ? 20 : 22,
+                              ),
+                              onPressed: () {
+                                Navigator.of(context).push(
+                                  MaterialPageRoute(builder: (_) => const CloudRemoteScreen()),
+                                );
+                              },
+                            ),
+                            GestureDetector(
+                              onTap: () => _showSwitchDevicesDialog(context),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(vertical: 11.0),
+                                child: ConstrainedBox(
+                                  constraints: BoxConstraints(maxWidth: isCompact ? 102 : 175),
+                                  child: Container(
+                                    padding: EdgeInsets.symmetric(horizontal: isCompact ? 7 : 10, vertical: 4),
+                                    decoration: BoxDecoration(
+                                      color: connection.isCloudMode
+                                          ? const Color(0x3300F2FE)
+                                          : const Color(0x7316132C),
+                                      borderRadius: BorderRadius.circular(10),
+                                      border: Border.all(
+                                        color: connection.isCloudMode
+                                            ? const Color(0x8800F2FE)
+                                            : Colors.white.withOpacity(0.08),
+                                      ),
+                                    ),
+                                    child: Center(
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            connection.isCloudMode ? Icons.cloud : Icons.devices,
+                                            color: connection.isCloudMode
+                                                ? const Color(0xFF00F2FE)
+                                                : const Color(0xFFADCCFF),
+                                            size: 13,
+                                          ),
+                                          const SizedBox(width: 4),
+                                          Flexible(
+                                            child: Text(
+                                              rawLabel,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: GoogleFonts.cairo(
+                                                color: Colors.white,
+                                                fontSize: isCompact ? 11 : 12,
+                                                fontWeight: FontWeight.bold,
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(width: 2),
+                                          const Icon(Icons.arrow_drop_down, color: Color(0xFFADCCFF), size: 15),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            IconButton(
+                              visualDensity: isCompact ? VisualDensity.compact : VisualDensity.standard,
+                              padding: EdgeInsets.symmetric(horizontal: isCompact ? 4 : 8),
+                              constraints: BoxConstraints(minWidth: isCompact ? 34 : 44, minHeight: 36),
+                              icon: Icon(Icons.sync_rounded, color: const Color(0xFF00F2FE), size: isCompact ? 20 : 22),
+                              tooltip: 'تحديث الاتصال والبيانات',
+                              onPressed: () => _handleRefreshAll(context),
+                            ),
+                          ],
                         );
                       },
                     ),
-                    GestureDetector(
-                      onTap: () => _showSwitchDevicesDialog(context),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 12.0),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                          decoration: BoxDecoration(
-                            color: connection.isCloudMode
-                                ? const Color(0x3300F2FE)
-                                : const Color(0x7316132C),
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(
-                              color: connection.isCloudMode
-                                  ? const Color(0x8800F2FE)
-                                  : Colors.white.withOpacity(0.08),
-                            ),
-                          ),
-                          child: Center(
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  connection.isCloudMode ? Icons.cloud : Icons.devices,
-                                  color: connection.isCloudMode
-                                      ? const Color(0xFF00F2FE)
-                                      : const Color(0xFFADCCFF),
-                                  size: 14,
-                                ),
-                                const SizedBox(width: 4),
-                                Text(
-                                  connection.isCloudMode
-                                      ? 'سحابي: ${connection.cloudDeviceId ?? ''}'
-                                      : (ref.watch(deviceNicknamesProvider)[connection.ip] ?? connection.ip ?? ''),
-                                  style: GoogleFonts.cairo(
-                                    color: Colors.white,
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                                const SizedBox(width: 2),
-                                const Icon(Icons.arrow_drop_down, color: Color(0xFFADCCFF), size: 16),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.sync_rounded, color: Color(0xFF00F2FE)),
-                      tooltip: 'تحديث الاتصال والبيانات',
-                      onPressed: () => _handleRefreshAll(context),
-                    ),
                     PopupMenuButton<String>(
+                      padding: EdgeInsets.zero,
                       icon: const Icon(Icons.more_vert, color: Colors.white),
                       color: const Color(0xFF1C132E),
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
@@ -10207,7 +10244,11 @@ class _AdhanSettingsCardState extends ConsumerState<_AdhanSettingsCard> {
                         controller: _fridayGapController,
                         keyboardType: TextInputType.number,
                         style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.bold),
-                        decoration: _dropdownDecoration('المدة بين الأذانين (دقيقة — الطبيعي 15 إلى 20)'),
+                        decoration: _dropdownDecoration('المدة بين الأذانين (دقيقة)').copyWith(
+                          helperText: 'الطبيعي من 15 إلى 20 دقيقة (قابل للتعديل)',
+                          helperStyle: GoogleFonts.cairo(color: Colors.white54, fontSize: 11),
+                          helperMaxLines: 2,
+                        ),
                       ),
                       const SizedBox(height: 8),
                       SwitchListTile(
@@ -10978,6 +11019,8 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
                     labelStyle: GoogleFonts.cairo(color: Colors.white60, fontSize: 12),
                     helperText: 'لمنع تكرار الترحيب سريعاً',
                     helperStyle: GoogleFonts.cairo(color: Colors.white30, fontSize: 10),
+                    helperMaxLines: 2,
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
                     filled: true,
                     fillColor: Colors.white.withOpacity(0.04),
                     border: OutlineInputBorder(borderRadius: BorderRadius.circular(14)),
@@ -10995,6 +11038,8 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
                     labelStyle: GoogleFonts.cairo(color: Colors.white60, fontSize: 12),
                     helperText: 'يُنصح بـ 10-15 د لمنع سكون الواي فاي',
                     helperStyle: GoogleFonts.cairo(color: Colors.white30, fontSize: 10),
+                    helperMaxLines: 2,
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
                     filled: true,
                     fillColor: Colors.white.withOpacity(0.04),
                     border: OutlineInputBorder(borderRadius: BorderRadius.circular(14)),
@@ -12486,8 +12531,8 @@ class _CloudMqttSettingsCardState extends ConsumerState<_CloudMqttSettingsCard> 
               const SizedBox(width: 10),
               Expanded(
                 child: Text(
-                  'التحكم السحابي عن بُعد (HiveMQ Cloud MQTT)',
-                  style: GoogleFonts.cairo(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15),
+                  'التحكم السحابي عن بُعد (EMQX / HiveMQ Cloud)',
+                  style: GoogleFonts.cairo(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14.5),
                 ),
               ),
               IconButton(
@@ -12535,7 +12580,7 @@ class _CloudMqttSettingsCardState extends ConsumerState<_CloudMqttSettingsCard> 
               children: [
                 Expanded(child: TextField(controller: _portCtrl, keyboardType: TextInputType.number, textAlign: TextAlign.left, style: const TextStyle(color: Colors.white, fontSize: 13.5), decoration: _fieldDeco('منفذ TLS', '8883'))),
                 const SizedBox(width: 10),
-                Expanded(child: TextField(controller: _wsPortCtrl, keyboardType: TextInputType.number, textAlign: TextAlign.left, style: const TextStyle(color: Colors.white, fontSize: 13.5), decoration: _fieldDeco('منفذ المتصفح WSS', '8884'))),
+                Expanded(child: TextField(controller: _wsPortCtrl, keyboardType: TextInputType.number, textAlign: TextAlign.left, style: const TextStyle(color: Colors.white, fontSize: 13.5), decoration: _fieldDeco('منفذ المتصفح WSS', '8084'))),
               ],
             ),
             const SizedBox(height: 10),

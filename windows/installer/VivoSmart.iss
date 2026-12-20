@@ -1,6 +1,6 @@
 ; Inno Setup script for VivoSmart Windows Installer (VivoSmart_Setup.exe)
 #define MyAppName "VivoSmart"
-#define MyAppVersion "1.0.17"
+#define MyAppVersion "1.0.18"
 #define MyAppPublisher "Vivo Smart - Eng. Seddik Abdelazim"
 #define MyAppExeName "VivoSmart.exe"
 
