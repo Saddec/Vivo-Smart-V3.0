@@ -1617,7 +1617,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       for (var f in filesList) {
         final String name = f['name'] ?? '';
         final bool isDir = f['isDirectory'] ?? false;
-        if (!isDir && !name.startsWith('prayer_csv/') && (name.endsWith('.mp3') || name.endsWith('.wav'))) {
+        if (!isDir && !name.startsWith('prayer_csv/') && (name.toLowerCase().endsWith('.mp3') || name.toLowerCase().endsWith('.wav'))) {
           audioFiles.add(name);
         }
       }
@@ -4310,7 +4310,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       for (var f in list) {
         final name = f['name'] as String? ?? '';
         final isDir = f['isDirectory'] as bool? ?? false;
-        if (!isDir && (name.endsWith('.mp3') || name.endsWith('.wav'))) {
+        if (!isDir && (name.toLowerCase().endsWith('.mp3') || name.toLowerCase().endsWith('.wav'))) {
           audioFiles.add(name);
         }
       }
@@ -6485,7 +6485,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
               for (var f in list) {
                 final name = f['name'] as String? ?? '';
                 final isDir = f['isDirectory'] as bool? ?? false;
-                if (!isDir && (name.endsWith('.mp3') || name.endsWith('.wav'))) {
+                if (!isDir && (name.toLowerCase().endsWith('.mp3') || name.toLowerCase().endsWith('.wav'))) {
                   audioFiles.add(name);
                 }
               }
@@ -7748,7 +7748,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         for (var f in filesList) {
           final String name = f['name'] ?? '';
           final bool isDir = f['isDirectory'] ?? false;
-          if (!isDir && !name.startsWith('prayer_csv/') && (name.endsWith('.mp3') || name.endsWith('.wav'))) {
+          if (!isDir && !name.startsWith('prayer_csv/') && (name.toLowerCase().endsWith('.mp3') || name.toLowerCase().endsWith('.wav'))) {
             audioFiles.add(name);
           }
         }
@@ -8175,7 +8175,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         for (var f in filesList) {
           final String name = f['name'] ?? '';
           final bool isDir = f['isDirectory'] ?? false;
-          if (!isDir && !name.startsWith('prayer_csv/') && (name.endsWith('.mp3') || name.endsWith('.wav'))) {
+          if (!isDir && !name.startsWith('prayer_csv/') && (name.toLowerCase().endsWith('.mp3') || name.toLowerCase().endsWith('.wav'))) {
             audioFiles.add(name);
           }
         }
@@ -8682,7 +8682,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     for (var f in filesList) {
       final String name = f['name'] ?? '';
       final bool isDir = f['isDirectory'] ?? false;
-      if (!isDir && !name.startsWith('prayer_csv/') && (name.endsWith('.mp3') || name.endsWith('.wav'))) {
+      if (!isDir && !name.startsWith('prayer_csv/') && (name.toLowerCase().endsWith('.mp3') || name.toLowerCase().endsWith('.wav'))) {
         audioFiles.add(name);
       }
     }
@@ -10012,7 +10012,7 @@ class _AdhanSettingsCardState extends ConsumerState<_AdhanSettingsCard> {
       for (var f in list) {
         final name = f['name'] as String? ?? '';
         final isDir = f['isDirectory'] as bool? ?? false;
-        if (!isDir && (name.endsWith('.mp3') || name.endsWith('.wav'))) {
+        if (!isDir && (name.toLowerCase().endsWith('.mp3') || name.toLowerCase().endsWith('.wav'))) {
           audioFiles.add(name);
         }
       }
@@ -10477,7 +10477,7 @@ class _PresenceSettingsCardState extends ConsumerState<_PresenceSettingsCard> {
       for (var f in list) {
         final name = f['name'] as String? ?? '';
         final isDir = f['isDirectory'] as bool? ?? false;
-        if (!isDir && (name.endsWith('.mp3') || name.endsWith('.wav'))) {
+        if (!isDir && (name.toLowerCase().endsWith('.mp3') || name.toLowerCase().endsWith('.wav'))) {
           audioFiles.add(name);
         }
       }
@@ -14964,7 +14964,7 @@ class _SystemSettingsCardState extends ConsumerState<_SystemSettingsCard> {
       for (var f in list) {
         final name = f['name'] as String? ?? '';
         final isDir = f['isDirectory'] as bool? ?? false;
-        if (!isDir && (name.endsWith('.mp3') || name.endsWith('.wav'))) {
+        if (!isDir && (name.toLowerCase().endsWith('.mp3') || name.toLowerCase().endsWith('.wav'))) {
           audioFiles.add(name);
         }
       }
