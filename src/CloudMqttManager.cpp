@@ -102,8 +102,8 @@ static const char CLOUD_ROOT_CAS_PEM[] =
 
 CloudMqttManager cloudMqttManager;
 
-static const unsigned long STATE_PUBLISH_INTERVAL_MS = 15000;
-static const unsigned long STATE_MIN_PUSH_GAP_MS = 1000;
+static const unsigned long STATE_PUBLISH_INTERVAL_MS = 30000;
+static const unsigned long STATE_MIN_PUSH_GAP_MS = 2000;
 static const size_t MAX_CMD_QUEUE_SIZE = 16;
 static const size_t MAX_CMD_PAYLOAD_BYTES = 16384;
 static const size_t MAX_HTTP_RESP_BYTES = 49152;
@@ -667,83 +667,190 @@ void CloudMqttManager::handleHttpProxy(
     int httpCode = -1;
     String respCt = "application/json";
     String respBody = "";
-    const char* headerKeys[] = {"Content-Type"};
+    bool handledDirectly = false;
 
-    // Try 127.0.0.1 loopback first, fallback to WiFi.localIP() if needed
-    for (int attempt = 0; attempt < 2; attempt++) {
-        String hostAddr = (attempt == 0) ? String("127.0.0.1") : WiFi.localIP().toString();
-        if (hostAddr.isEmpty() || hostAddr == "0.0.0.0") continue;
+    // Zero-socket direct in-memory handlers for high-frequency polled GET endpoints!
+    // Eliminates ~95% of loopback TCP sockets and prevents lwIP TIME_WAIT/PCB exhaustion on ESP32-S3.
+    if (method == "GET") {
+        int qPos = path.indexOf('?');
+        String basePath = (qPos >= 0) ? path.substring(0, qPos) : path;
+        String queryStr = (qPos >= 0) ? path.substring(qPos + 1) : "";
 
-        WiFiClient localClient;
-        HTTPClient http;
-        http.setReuse(false);
-        http.setTimeout(8000);
-        if (!http.begin(localClient, String("http://") + hostAddr + path)) {
-            continue;
-        }
-        http.collectHeaders(headerKeys, 1);
-        http.addHeader("X-Session-Token", getCloudInternalToken());
-        http.addHeader("Connection", "close");
-
-        if (method == "GET") {
-            httpCode = http.GET();
-        } else if (method == "POST") {
-            http.addHeader("Content-Type", ct);
-            if (sendPtr != nullptr && sendLen > 0) {
-                httpCode = http.POST((uint8_t*)sendPtr, sendLen);
-            } else {
-                httpCode = http.POST("");
+        if (basePath == "/api/status") {
+            DynamicJsonDocument sdoc(1024);
+            bool isPlaying = (audioManager.getState() != AUDIO_IDLE);
+            sdoc["authenticated"] = true;
+            sdoc["playing"] = isPlaying;
+            sdoc["file"] = audioManager.getCurrentFile();
+            sdoc["volume"] = audioManager.getVolume();
+            sdoc["state"] = (int)audioManager.getState();
+            sdoc["adhan"] = audioManager.isAdhanPlaying();
+            sdoc["eidMode"] = isEidMode();
+            sdoc["status_text"] = isPlaying ? audioManager.getAudioDescription() : "متوقف";
+            sdoc["wifi"] = WiFi.status() == WL_CONNECTED;
+            sdoc["ip"] = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
+            sdoc["time"] = getCurrentTimeStr();
+            sdoc["greg"] = getCurrentDateStr();
+            sdoc["hijri"] = PrayerTimesEngine::gregorianToHijri(time(nullptr));
+            serializeJson(sdoc, respBody);
+            httpCode = 200;
+            handledDirectly = true;
+        } else if (basePath == "/api/clock") {
+            DynamicJsonDocument cdoc(256);
+            cdoc["time"] = getCurrentTimeStr();
+            cdoc["greg"] = getCurrentDateStr();
+            cdoc["hijri"] = PrayerTimesEngine::gregorianToHijri(time(nullptr));
+            serializeJson(cdoc, respBody);
+            httpCode = 200;
+            handledDirectly = true;
+        } else if (basePath == "/api/prayer/times" && queryStr.length() == 0) {
+            PrayerTimesResult pt = getTodayPrayerSafe();
+            if (pt.valid) {
+                DynamicJsonDocument pdoc(512);
+                pdoc["valid"] = pt.valid;
+                pdoc["fajr"] = pt.fajr;
+                pdoc["sunrise"] = pt.sunrise;
+                pdoc["dhuhr"] = pt.dhuhr;
+                pdoc["asr"] = pt.asr;
+                pdoc["maghrib"] = pt.maghrib;
+                pdoc["isha"] = pt.isha;
+                pdoc["source"] = pt.source;
+                pdoc["next"] = computeNextPrayerStr(pt);
+                serializeJson(pdoc, respBody);
+                httpCode = 200;
+                handledDirectly = true;
             }
-        } else {
-            if (sendPtr != nullptr && sendLen > 0) {
-                http.addHeader("Content-Type", ct);
-                httpCode = http.sendRequest(method.c_str(), (uint8_t*)sendPtr, sendLen);
-            } else {
-                httpCode = http.sendRequest(method.c_str());
-            }
-        }
-
-        if (httpCode > 0) {
-            if (http.hasHeader("Content-Type")) {
-                respCt = http.header("Content-Type");
-                respCt.replace("\"", "");
-            }
-            int contentLen = http.getSize();
-            if (contentLen > (int)MAX_HTTP_RESP_BYTES) {
-                http.end();
-                publishResponse(reqId, "http", false, "\"status\":413,\"error\":\"response_too_large\"");
-                return;
-            }
-            WiFiClient* stream = http.getStreamPtr();
-            if (stream != nullptr) {
-                if (contentLen > 0) respBody.reserve((size_t)contentLen + 1);
-                uint8_t buf[512];
-                unsigned long readStart = millis();
-                while ((http.connected() || stream->available() > 0) && (contentLen > 0 || contentLen == -1)) {
-                    size_t avail = stream->available();
-                    if (avail > 0) {
-                        size_t toRead = avail < sizeof(buf) ? avail : sizeof(buf);
-                        if (respBody.length() + toRead > MAX_HTTP_RESP_BYTES) {
-                            toRead = MAX_HTTP_RESP_BYTES - respBody.length();
-                        }
-                        if (toRead == 0) break;
-                        int n = stream->readBytes(buf, toRead);
-                        if (n > 0) {
-                            respBody.concat((const char*)buf, (size_t)n);
-                            if (contentLen > 0) contentLen -= n;
-                        }
-                        readStart = millis();
-                    } else {
-                        if (!http.connected()) break;
-                        if (millis() - readStart > 3000) break;
-                        vTaskDelay(pdMS_TO_TICKS(2));
-                    }
+        } else if (basePath == "/api/logs") {
+            int limit = 35;
+            String level = "";
+            if (queryStr.length() > 0) {
+                int lIdx = queryStr.indexOf("limit=");
+                if (lIdx >= 0) {
+                    int end = queryStr.indexOf('&', lIdx);
+                    String lVal = (end >= 0) ? queryStr.substring(lIdx + 6, end) : queryStr.substring(lIdx + 6);
+                    int parsed = lVal.toInt();
+                    if (parsed > 0) limit = parsed;
+                }
+                int lvIdx = queryStr.indexOf("level=");
+                if (lvIdx >= 0) {
+                    int end = queryStr.indexOf('&', lvIdx);
+                    level = (end >= 0) ? queryStr.substring(lvIdx + 6, end) : queryStr.substring(lvIdx + 6);
                 }
             }
-            http.end();
-            break;
+            respBody = buildLogsJson(limit, level);
+            httpCode = 200;
+            handledDirectly = true;
+        } else if (basePath == "/api/presence/status") {
+            respBody = getPresenceStatusJson();
+            httpCode = 200;
+            handledDirectly = true;
+        } else if (basePath == "/api/presence/config") {
+            respBody = getPresenceConfigJson();
+            httpCode = 200;
+            handledDirectly = true;
+        } else if (basePath == "/api/cloud/config") {
+            respBody = getStatusJson();
+            httpCode = 200;
+            handledDirectly = true;
+        } else if (basePath == "/api/gpio/states") {
+            respBody = getGpioOutputStatesJson();
+            httpCode = 200;
+            handledDirectly = true;
+        } else if (basePath == "/api/gpio/inputs/states") {
+            respBody = getGpioInputStatesJson();
+            httpCode = 200;
+            handledDirectly = true;
+        } else if (basePath == "/api/scheduler/list") {
+            respBody = scheduler.getAlertsJson();
+            httpCode = 200;
+            handledDirectly = true;
         }
-        http.end();
+    }
+
+    if (!handledDirectly) {
+        if (ESP.getFreeHeap() < 16000) {
+            publishResponse(reqId, "http", false, "\"status\":503,\"error\":\"low_heap\"");
+            return;
+        }
+
+        const char* headerKeys[] = {"Content-Type"};
+
+        // Try 127.0.0.1 loopback first, fallback to WiFi.localIP() if needed
+        for (int attempt = 0; attempt < 2; attempt++) {
+            String hostAddr = (attempt == 0) ? String("127.0.0.1") : WiFi.localIP().toString();
+            if (hostAddr.isEmpty() || hostAddr == "0.0.0.0") continue;
+
+            WiFiClient localClient;
+            HTTPClient http;
+            http.setReuse(false);
+            http.setTimeout(5000);
+            if (!http.begin(localClient, String("http://") + hostAddr + path)) {
+                continue;
+            }
+            http.collectHeaders(headerKeys, 1);
+            http.addHeader("X-Session-Token", getCloudInternalToken());
+            http.addHeader("Connection", "close");
+
+            if (method == "GET") {
+                httpCode = http.GET();
+            } else if (method == "POST") {
+                http.addHeader("Content-Type", ct);
+                if (sendPtr != nullptr && sendLen > 0) {
+                    httpCode = http.POST((uint8_t*)sendPtr, sendLen);
+                } else {
+                    httpCode = http.POST("");
+                }
+            } else {
+                if (sendPtr != nullptr && sendLen > 0) {
+                    http.addHeader("Content-Type", ct);
+                    httpCode = http.sendRequest(method.c_str(), (uint8_t*)sendPtr, sendLen);
+                } else {
+                    httpCode = http.sendRequest(method.c_str());
+                }
+            }
+
+            if (httpCode > 0) {
+                if (http.hasHeader("Content-Type")) {
+                    respCt = http.header("Content-Type");
+                    respCt.replace("\"", "");
+                }
+                int contentLen = http.getSize();
+                if (contentLen > (int)MAX_HTTP_RESP_BYTES) {
+                    http.end();
+                    publishResponse(reqId, "http", false, "\"status\":413,\"error\":\"response_too_large\"");
+                    return;
+                }
+                WiFiClient* stream = http.getStreamPtr();
+                if (stream != nullptr) {
+                    if (contentLen > 0) respBody.reserve((size_t)contentLen + 1);
+                    uint8_t buf[512];
+                    unsigned long readStart = millis();
+                    while ((http.connected() || stream->available() > 0) && (contentLen > 0 || contentLen == -1)) {
+                        size_t avail = stream->available();
+                        if (avail > 0) {
+                            size_t toRead = avail < sizeof(buf) ? avail : sizeof(buf);
+                            if (respBody.length() + toRead > MAX_HTTP_RESP_BYTES) {
+                                toRead = MAX_HTTP_RESP_BYTES - respBody.length();
+                            }
+                            if (toRead == 0) break;
+                            int n = stream->readBytes(buf, toRead);
+                            if (n > 0) {
+                                respBody.concat((const char*)buf, (size_t)n);
+                                if (contentLen > 0) contentLen -= n;
+                            }
+                            readStart = millis();
+                        } else {
+                            if (!http.connected()) break;
+                            if (millis() - readStart > 3000) break;
+                            vTaskDelay(pdMS_TO_TICKS(2));
+                        }
+                    }
+                }
+                http.end();
+                break;
+            }
+            http.end();
+        }
     }
 
     if (httpCode <= 0) {

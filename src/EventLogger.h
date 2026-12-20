@@ -63,8 +63,8 @@ private:
     unsigned long _lastCircularCheckTime;
     bool _initialized;
 
-    static const size_t MAX_RECENT_LOGS = 200;
-    static const size_t MAX_WRITE_BUFFER = 50; // Force flush when write buffer reaches this size
+    static const size_t MAX_RECENT_LOGS = 60;
+    static const size_t MAX_WRITE_BUFFER = 25; // Force flush when write buffer reaches this size
 };
 
 // Logging Macros

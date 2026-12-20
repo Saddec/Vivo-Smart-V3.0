@@ -6,6 +6,8 @@
 static const uint32_t sdPrimaryFreq = 10000000;   // 10MHz لأقصى توافقية مع مختلف أنواع الكروت والأسلاك
 static const uint32_t sdFallbackFreq = 4000000;   // 4MHz احتياطي فائق الاستقرار
 static const unsigned long sdRetryIntervalMs = 15000;
+static const unsigned long sdBackoffRetryIntervalMs = 120000; // 2 min backoff when no SD card is physically connected
+static uint8_t sdConsecutiveFailures = 0;
 
 struct SDPinSet {
     uint8_t cs;
@@ -80,6 +82,7 @@ static bool mountSD(const SDPinSet& pins, uint32_t frequency) {
 
     if (!SD.begin(pins.cs, SPI, frequency)) {
         lastSdError = String(pins.name) + "_begin_failed_" + String(frequency);
+        SD.end();
         SPI.end();
         pinMode(pins.cs, INPUT_PULLUP);
         return false;
@@ -108,7 +111,8 @@ static bool mountSD(const SDPinSet& pins, uint32_t frequency) {
 bool initSDCard(bool force) {
     unsigned long nowMs = millis();
     if (!force && sdInitialized) return true;
-    if (!force && nowMs - lastSdAttempt < sdRetryIntervalMs) return false;
+    unsigned long activeInterval = (sdConsecutiveFailures >= 2) ? sdBackoffRetryIntervalMs : sdRetryIntervalMs;
+    if (!force && nowMs - lastSdAttempt < activeInterval) return false;
 
     lockSD();
     lastSdAttempt = nowMs;
@@ -123,6 +127,7 @@ bool initSDCard(bool force) {
     // محاولة أولى بتردد 10MHz
     if (mountSD(activePins, sdPrimaryFreq)) {
         sdInitialized = true;
+        sdConsecutiveFailures = 0;
         Serial.printf("[SD] ✅ Card Mounted Successfully!\n");
         Serial.printf("[SD] Type: %s | Size: %lu MB | Pins: CS=%u SCK=%u MISO=%u MOSI=%u (Freq: %lu Hz)\n",
                       getSDCardTypeName(), (unsigned long)getSDTotalMB(),
@@ -134,14 +139,15 @@ bool initSDCard(bool force) {
     // محاولة ثانية بتردد احتياطي 4MHz فائق الاستقرار
     if (mountSD(activePins, sdFallbackFreq)) {
         sdInitialized = true;
+        sdConsecutiveFailures = 0;
         Serial.printf("[SD] ✅ Card Mounted Successfully (Fallback 4MHz)\n");
         Serial.printf("[SD] Type: %s | Size: %lu MB\n", getSDCardTypeName(), (unsigned long)getSDTotalMB());
         unlockSD();
         return true;
     }
 
-    Serial.printf("[SD] ❌ SD Card failed: %s\n", lastSdError.c_str());
-    Serial.println("[SD] تحقق من: التوصيلات + صيغة الكارت (FAT32) + 3.3V");
+    if (sdConsecutiveFailures < 250) sdConsecutiveFailures++;
+    Serial.printf("[SD] ❌ SD Card failed: %s (failures=%u)\n", lastSdError.c_str(), sdConsecutiveFailures);
     unlockSD();
     return false;
 }
@@ -151,7 +157,8 @@ bool isSDReady() {
 }
 
 bool shouldRetrySDCard() {
-    return !sdInitialized && (millis() - lastSdAttempt >= sdRetryIntervalMs);
+    unsigned long activeInterval = (sdConsecutiveFailures >= 2) ? sdBackoffRetryIntervalMs : sdRetryIntervalMs;
+    return !sdInitialized && (millis() - lastSdAttempt >= activeInterval);
 }
 
 const char* getSDCardTypeName() {

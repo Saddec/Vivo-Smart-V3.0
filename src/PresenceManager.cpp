@@ -975,6 +975,7 @@ static void networkScanTask(void *pvParam) {
 
 void triggerNetworkScanAsync(bool forPresenceOnly) {
     if (netScanRunning) return;
+    if (ESP.getFreeHeap() < 24000) return; // Heap safety guard on no-PSRAM ESP32-S3
     if (netScanMutex == NULL) netScanMutex = xSemaphoreCreateMutex();
     netScanPresenceOnly = forPresenceOnly;
     netScanRunning = true;

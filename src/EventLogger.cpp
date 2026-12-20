@@ -159,12 +159,18 @@ void EventLogger::log(LogLevel level, const char* category, const char* format, 
         _recentLogs.erase(_recentLogs.begin());
     }
 
-    // Add to SD write buffer
-    _writeBuffer.push_back(entry);
-    if (_writeBuffer.size() > 150) {
-        _writeBuffer.erase(_writeBuffer.begin());
+    // Only queue SD write buffer when an SD card is mounted (prevents ~24KB RAM waste + 5s copy spikes when no SD is attached)
+    bool shouldWake = false;
+    if (isSDReady()) {
+        _writeBuffer.push_back(entry);
+        if (_writeBuffer.size() > 35) {
+            _writeBuffer.erase(_writeBuffer.begin());
+        }
+        shouldWake = (level == LOG_LEVEL_ERROR || level == LOG_LEVEL_CRITICAL || _writeBuffer.size() >= MAX_WRITE_BUFFER);
+    } else if (!_writeBuffer.empty()) {
+        _writeBuffer.clear();
+        _writeBuffer.shrink_to_fit();
     }
-    bool shouldWake = (level == LOG_LEVEL_ERROR || level == LOG_LEVEL_CRITICAL || _writeBuffer.size() >= MAX_WRITE_BUFFER);
     xSemaphoreGiveRecursive(_mutex);
 
     if (shouldWake && loggerTaskHandle != NULL && audioManager.getState() == AUDIO_IDLE) {
@@ -173,29 +179,19 @@ void EventLogger::log(LogLevel level, const char* category, const char* format, 
 }
 
 void EventLogger::flush() {
-    std::vector<String> tempBuffer;
+    // Fast-path exit BEFORE locking or copying any vectors when SD is absent or audio is active!
+    if (!isSDReady() || audioManager.getState() != AUDIO_IDLE) {
+        return;
+    }
 
+    std::vector<String> tempBuffer;
     if (!_mutex || xSemaphoreTakeRecursive(_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
     if (_writeBuffer.empty()) {
         xSemaphoreGiveRecursive(_mutex);
         return;
     }
-    tempBuffer = _writeBuffer;
-    _writeBuffer.clear();
+    tempBuffer.swap(_writeBuffer);
     xSemaphoreGiveRecursive(_mutex);
-
-    if (!isSDReady() || audioManager.getState() != AUDIO_IDLE) {
-        // SD is not ready or audio is playing, keep in memory with a safety cap to prevent OOM
-        if (xSemaphoreTakeRecursive(_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            tempBuffer.insert(tempBuffer.end(), _writeBuffer.begin(), _writeBuffer.end());
-            if (tempBuffer.size() > 150) {
-                tempBuffer.erase(tempBuffer.begin(), tempBuffer.begin() + (tempBuffer.size() - 150));
-            }
-            _writeBuffer = tempBuffer;
-            xSemaphoreGiveRecursive(_mutex);
-        }
-        return;
-    }
 
     lockSD();
     if (!SD.exists("/logs")) {

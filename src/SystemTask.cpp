@@ -1152,8 +1152,15 @@ void systemTask(void *pvParameters) {
         updateLEDTask();
         maintainWiFi();
         if (shouldRetrySDCard() && audioManager.getState() == AUDIO_IDLE) {
-            LOG_SYS("SYSTEM", "Retrying SD card initialization... Last error: %s", getLastSDError().c_str());
-            initSDCard(false);
+            static uint8_t sdRetryLogCount = 0;
+            if (sdRetryLogCount < 2) {
+                LOG_SYS("SYSTEM", "SD card not detected (%s) — backing off background checks to 2m", getLastSDError().c_str());
+                sdRetryLogCount++;
+            }
+            if (initSDCard(false)) {
+                sdRetryLogCount = 0;
+                LOG_SYS("SYSTEM", "SD card mounted successfully");
+            }
         }
         checkPrayerTimes();
         checkGpioSchedules();
