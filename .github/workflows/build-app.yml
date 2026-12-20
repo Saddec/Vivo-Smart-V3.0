@@ -79,22 +79,28 @@ jobs:
             exit 1
           }
 
-      - name: Package Windows Release
+      - name: Package Windows Release & Build Setup.exe
         shell: pwsh
         run: |
           $rel = "build\windows\x64\runner\Release"
           if (Test-Path "$rel\vivo_smart_app.exe") {
-            Copy-Item "$rel\vivo_smart_app.exe" "$rel\VivoSmart.exe" -Force
+            Move-Item "$rel\vivo_smart_app.exe" "$rel\VivoSmart.exe" -Force
           }
           foreach ($dll in @("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
             $src = Join-Path "$env:WINDIR\System32" $dll
             if (Test-Path $src) { Copy-Item $src -Destination $rel -Force }
           }
           Compress-Archive -Path "$rel\*" -DestinationPath "VivoSmart_Windows.zip" -Force
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (Test-Path $iscc) {
+            & $iscc "/DSourceDir=$PWD\$rel" "/DOutDir=$PWD" "windows\installer\VivoSmart.iss"
+          }
 
-      - name: Upload VivoSmart_Windows.zip
+      - name: Upload VivoSmart_Setup.exe & VivoSmart_Windows.zip
         uses: actions/upload-artifact@v4
         with:
           name: VivoSmart-Windows
-          path: VivoSmart_Windows.zip
+          path: |
+            VivoSmart_Setup.exe
+            VivoSmart_Windows.zip
           retention-days: 30
