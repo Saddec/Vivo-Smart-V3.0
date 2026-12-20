@@ -93,6 +93,19 @@ struct ActiveSessionSlot {
 };
 static ActiveSessionSlot activeSessions[MAX_ACTIVE_SESSIONS];
 static int cachedSessionTimeoutMins = 10;
+static String g_cloudInternalToken = "";
+
+String getCloudInternalToken() {
+    if (g_cloudInternalToken.length() == 0) {
+        uint32_t r1 = esp_random();
+        uint32_t r2 = esp_random();
+        uint32_t r3 = esp_random();
+        char buf[33];
+        snprintf(buf, sizeof(buf), "%08x%08x%08x", r1, r2, r3);
+        g_cloudInternalToken = String(buf);
+    }
+    return g_cloudInternalToken;
+}
 
 static String generateSessionToken() {
     uint32_t r1 = esp_random();
@@ -145,6 +158,9 @@ static void loadSessionsFromNVSUnlocked() {
 
 static bool validateSessionToken(const String& token, bool refreshActivity) {
     if (token.length() == 0) return false;
+    if (g_cloudInternalToken.length() > 0 && token == g_cloudInternalToken) {
+        return true;
+    }
     if (sessionMutex && xSemaphoreTake(sessionMutex, pdMS_TO_TICKS(100)) != pdTRUE) return false;
 
     unsigned long now = millis();
@@ -234,6 +250,7 @@ static void initWebServerLocks() {
     if (uploadMutex == NULL) uploadMutex = xSemaphoreCreateMutex();
     if (calendarJobMutex == NULL) calendarJobMutex = xSemaphoreCreateMutex();
     if (sessionMutex == NULL) sessionMutex = xSemaphoreCreateMutex();
+    getCloudInternalToken();
     loadSessionsFromNVSUnlocked();
 }
 

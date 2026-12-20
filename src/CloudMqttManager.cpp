@@ -1,4 +1,5 @@
 #include "CloudMqttManager.h"
+#include "VivoWebServer.h"
 #include "SystemTask.h"
 #include "AudioTask.h"
 #include "GPIOManager.h"
@@ -10,10 +11,13 @@
 #include "PrayerTimesEngine.h"
 
 #include <WiFi.h>
+#include <WiFiClient.h>
+#include <HTTPClient.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
 #include <LittleFS.h>
 #include <SD.h>
+#include <mbedtls/base64.h>
 
 // Root CA certificates for major free TLS MQTT cloud brokers:
 // 1. DigiCert Global Root G2 (EMQX Cloud Serverless *.emqxsl.com, valid until 2038)
@@ -100,8 +104,10 @@ CloudMqttManager cloudMqttManager;
 
 static const unsigned long STATE_PUBLISH_INTERVAL_MS = 15000;
 static const unsigned long STATE_MIN_PUSH_GAP_MS = 1000;
-static const size_t MAX_CMD_QUEUE_SIZE = 8;
-static const size_t MAX_CMD_PAYLOAD_BYTES = 4096;
+static const size_t MAX_CMD_QUEUE_SIZE = 16;
+static const size_t MAX_CMD_PAYLOAD_BYTES = 16384;
+static const size_t MAX_HTTP_RESP_BYTES = 49152;
+static const size_t HTTP_CHUNK_RAW_BYTES = 2700;
 
 String CloudMqttManager::getDefaultDeviceId() {
     uint64_t mac = ESP.getEfuseMac();
@@ -216,8 +222,8 @@ void CloudMqttManager::startClient() {
     cfg.keepalive = 45;
     cfg.reconnect_timeout_ms = 10000;
     cfg.network_timeout_ms = 10000;
-    cfg.buffer_size = 4096;
-    cfg.out_buffer_size = 8192;
+    cfg.buffer_size = 6144;
+    cfg.out_buffer_size = 6144;
     cfg.task_stack = 8192;
     cfg.task_prio = 3;
 
@@ -614,8 +620,181 @@ String CloudMqttManager::buildRadiosJson() {
     return content.length() > 0 ? content : "[]";
 }
 
+void CloudMqttManager::handleHttpProxy(
+    const String& reqId,
+    const String& methodIn,
+    const String& pathIn,
+    const String& ctIn,
+    const String& bodyIn,
+    const String& bodyB64
+) {
+    String path = pathIn;
+    path.trim();
+    if (!path.startsWith("/api/") && path != "/radios.json") {
+        publishResponse(reqId, "http", false, "\"status\":403,\"error\":\"invalid_path\"");
+        return;
+    }
+
+    String method = methodIn;
+    method.toUpperCase();
+    if (method != "GET" && method != "POST" && method != "DELETE" && method != "PUT") {
+        method = "GET";
+    }
+
+    String ct = ctIn.length() > 0 ? ctIn : "application/x-www-form-urlencoded;charset=UTF-8";
+
+    // Prepare optional raw/binary payload
+    std::vector<uint8_t> binPayload;
+    const uint8_t* sendPtr = nullptr;
+    size_t sendLen = 0;
+    if (bodyB64.length() > 0) {
+        size_t maxDec = (bodyB64.length() * 3) / 4 + 4;
+        binPayload.resize(maxDec);
+        size_t decLen = 0;
+        if (mbedtls_base64_decode(binPayload.data(), binPayload.size(), &decLen,
+                (const unsigned char*)bodyB64.c_str(), bodyB64.length()) == 0) {
+            sendPtr = binPayload.data();
+            sendLen = decLen;
+        } else {
+            publishResponse(reqId, "http", false, "\"status\":400,\"error\":\"invalid_b64\"");
+            return;
+        }
+    } else if (bodyIn.length() > 0) {
+        sendPtr = (const uint8_t*)bodyIn.c_str();
+        sendLen = bodyIn.length();
+    }
+
+    int httpCode = -1;
+    String respCt = "application/json";
+    String respBody = "";
+    const char* headerKeys[] = {"Content-Type"};
+
+    // Try 127.0.0.1 loopback first, fallback to WiFi.localIP() if needed
+    for (int attempt = 0; attempt < 2; attempt++) {
+        String hostAddr = (attempt == 0) ? String("127.0.0.1") : WiFi.localIP().toString();
+        if (hostAddr.isEmpty() || hostAddr == "0.0.0.0") continue;
+
+        WiFiClient localClient;
+        HTTPClient http;
+        http.setReuse(false);
+        http.setTimeout(8000);
+        if (!http.begin(localClient, String("http://") + hostAddr + path)) {
+            continue;
+        }
+        http.collectHeaders(headerKeys, 1);
+        http.addHeader("X-Session-Token", getCloudInternalToken());
+        http.addHeader("Connection", "close");
+
+        if (method == "GET") {
+            httpCode = http.GET();
+        } else if (method == "POST") {
+            http.addHeader("Content-Type", ct);
+            if (sendPtr != nullptr && sendLen > 0) {
+                httpCode = http.POST((uint8_t*)sendPtr, sendLen);
+            } else {
+                httpCode = http.POST("");
+            }
+        } else {
+            if (sendPtr != nullptr && sendLen > 0) {
+                http.addHeader("Content-Type", ct);
+                httpCode = http.sendRequest(method.c_str(), (uint8_t*)sendPtr, sendLen);
+            } else {
+                httpCode = http.sendRequest(method.c_str());
+            }
+        }
+
+        if (httpCode > 0) {
+            if (http.hasHeader("Content-Type")) {
+                respCt = http.header("Content-Type");
+                respCt.replace("\"", "");
+            }
+            int contentLen = http.getSize();
+            if (contentLen > (int)MAX_HTTP_RESP_BYTES) {
+                http.end();
+                publishResponse(reqId, "http", false, "\"status\":413,\"error\":\"response_too_large\"");
+                return;
+            }
+            WiFiClient* stream = http.getStreamPtr();
+            if (stream != nullptr) {
+                if (contentLen > 0) respBody.reserve((size_t)contentLen + 1);
+                uint8_t buf[512];
+                unsigned long readStart = millis();
+                while ((http.connected() || stream->available() > 0) && (contentLen > 0 || contentLen == -1)) {
+                    size_t avail = stream->available();
+                    if (avail > 0) {
+                        size_t toRead = avail < sizeof(buf) ? avail : sizeof(buf);
+                        if (respBody.length() + toRead > MAX_HTTP_RESP_BYTES) {
+                            toRead = MAX_HTTP_RESP_BYTES - respBody.length();
+                        }
+                        if (toRead == 0) break;
+                        int n = stream->readBytes(buf, toRead);
+                        if (n > 0) {
+                            respBody.concat((const char*)buf, (size_t)n);
+                            if (contentLen > 0) contentLen -= n;
+                        }
+                        readStart = millis();
+                    } else {
+                        if (!http.connected()) break;
+                        if (millis() - readStart > 3000) break;
+                        vTaskDelay(pdMS_TO_TICKS(2));
+                    }
+                }
+            }
+            http.end();
+            break;
+        }
+        http.end();
+    }
+
+    if (httpCode <= 0) {
+        publishResponse(reqId, "http", false, "\"status\":502,\"error\":\"loopback_err_" + String(httpCode) + "\"");
+        return;
+    }
+
+    if ((method == "POST" || method == "DELETE") && httpCode == 200 && !path.startsWith("/api/time/sync_browser")) {
+        _stateDirty = true;
+    }
+
+    // Stream response back in Base64 chunks (safe for Arabic UTF-8, JSON, CSV, and low RAM)
+    size_t totalBytes = respBody.length();
+    size_t totalChunks = (totalBytes == 0) ? 1 : ((totalBytes + HTTP_CHUNK_RAW_BYTES - 1) / HTTP_CHUNK_RAW_BYTES);
+    std::vector<unsigned char> b64Buf((HTTP_CHUNK_RAW_BYTES * 4) / 3 + 16);
+
+    for (size_t seq = 0; seq < totalChunks; seq++) {
+        size_t offset = seq * HTTP_CHUNK_RAW_BYTES;
+        size_t chunkLen = (offset < totalBytes) ? min(HTTP_CHUNK_RAW_BYTES, totalBytes - offset) : 0;
+        size_t outLen = 0;
+        if (chunkLen > 0) {
+            mbedtls_base64_encode(
+                b64Buf.data(),
+                b64Buf.size(),
+                &outLen,
+                (const unsigned char*)(respBody.c_str() + offset),
+                chunkLen
+            );
+        }
+        b64Buf[outLen] = '\0';
+
+        String extra;
+        extra.reserve(outLen + 96);
+        extra = "\"status\":" + String(httpCode)
+              + ",\"ct\":\"" + respCt + "\""
+              + ",\"seq\":" + String((unsigned long)seq)
+              + ",\"total\":" + String((unsigned long)totalChunks)
+              + ",\"b64\":\"" + String((const char*)b64Buf.data()) + "\"";
+        publishResponse(reqId, "http", true, extra);
+
+        if (totalChunks > 1 && seq + 1 < totalChunks) {
+            vTaskDelay(pdMS_TO_TICKS(15));
+        }
+    }
+}
+
 void CloudMqttManager::handleCommand(const String& payload) {
-    DynamicJsonDocument doc(1536);
+    size_t docCap = payload.length() + 1024;
+    if (docCap < 1536) docCap = 1536;
+    if (docCap > 24576) docCap = 24576;
+    DynamicJsonDocument doc(docCap);
     DeserializationError err = deserializeJson(doc, payload);
     if (err != DeserializationError::Ok) return;
 
@@ -636,6 +815,16 @@ void CloudMqttManager::handleCommand(const String& payload) {
     if (pass != savedPass) {
         LOG_W("CLOUD", "Rejected unauthorized cloud command '%s'", action.c_str());
         publishResponse(reqId, action, false, "\"error\":\"invalid_password\"");
+        return;
+    }
+
+    if (action == "http") {
+        String method = doc["method"] | "GET";
+        String path = doc["path"] | "";
+        String ct = doc["ct"] | "";
+        String body = doc["body"] | "";
+        String bodyB64 = doc["b64"] | "";
+        handleHttpProxy(reqId, method, path, ct, body, bodyB64);
         return;
     }
 

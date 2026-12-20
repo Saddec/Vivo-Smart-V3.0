@@ -62,6 +62,7 @@ private:
     void publishState();
     void publishResponse(const String& reqId, const String& action, bool ok, const String& extraJson = "");
     void handleCommand(const String& payload);
+    void handleHttpProxy(const String& reqId, const String& method, const String& path, const String& ct, const String& body, const String& bodyB64);
     String buildStateJson();
     String buildFilesJson();
     String buildRadiosJson();
