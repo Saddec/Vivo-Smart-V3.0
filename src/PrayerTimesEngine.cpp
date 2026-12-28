@@ -292,8 +292,10 @@ bool PrayerTimesEngine::fetchOnline(const String& country, const String& city, t
 
     WiFiClientSecure client;
     client.setInsecure();
+    client.setTimeout(4);
 
     HTTPClient http;
+    http.setConnectTimeout(3000);
     http.setTimeout(3500);
     http.useHTTP10(true);
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
@@ -332,7 +334,7 @@ bool PrayerTimesEngine::fetchOnline(const String& country, const String& city, t
         Serial.println("[Prayer] Umm Al-Qura calibration applied: dhuhr=+1 asr=+1");
     }
 
-    if (xSemaphoreTake(s_onlineCacheMutex, portMAX_DELAY) == pdTRUE) {
+    if (xSemaphoreTake(s_onlineCacheMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
         s_cachedOnlineKey = key;
         s_cachedOnlineResult = result;
         xSemaphoreGive(s_onlineCacheMutex);

@@ -212,8 +212,63 @@ static void lockPresence() {
     xSemaphoreTakeRecursive(presenceMutex, portMAX_DELAY);
 }
 
+static bool tryLockPresence(uint32_t timeoutMs) {
+    if (presenceMutex == NULL) presenceMutex = xSemaphoreCreateRecursiveMutex();
+    return xSemaphoreTakeRecursive(presenceMutex, pdMS_TO_TICKS(timeoutMs)) == pdTRUE;
+}
+
 static void unlockPresence() {
     if (presenceMutex != NULL) xSemaphoreGiveRecursive(presenceMutex);
+}
+
+// Lock-free / spinlock-protected pending client IP queue so AsyncTCP (VivoWebServer) NEVER
+// calls LOCK_TCPIP_CORE() or lockPresence(portMAX_DELAY) from an AsyncWebServer callback!
+static portMUX_TYPE pendingClientIpMux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t pendingClientIps[8] = {0};
+static uint8_t pendingClientIpCount = 0;
+
+static void processPendingClientIps() {
+    uint32_t localIps[8];
+    uint8_t count = 0;
+    portENTER_CRITICAL(&pendingClientIpMux);
+    count = pendingClientIpCount;
+    for (uint8_t i = 0; i < count; i++) {
+        localIps[i] = pendingClientIps[i];
+    }
+    pendingClientIpCount = 0;
+    portEXIT_CRITICAL(&pendingClientIpMux);
+
+    if (count == 0 || WiFi.status() != WL_CONNECTED) return;
+
+    unsigned long now = millis();
+    for (uint8_t k = 0; k < count; k++) {
+        IPAddress clientIp(localIps[k]);
+        if (clientIp == IPAddress(0,0,0,0)) continue;
+        uint8_t mac[6];
+        if (!safeArpFindMac(clientIp, mac)) continue;
+
+        char mBuf[18];
+        snprintf(mBuf, sizeof(mBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        String ipStr = clientIp.toString();
+
+        lockPresence();
+        for (uint8_t i = 0; i < currentConfig.deviceCount; i++) {
+            PresenceDevice& dev = currentConfig.devices[i];
+            if (!dev.enabled || strcasecmp(dev.mac, mBuf) != 0) continue;
+            if (ipStr.length() > 0 && strncmp(dev.lastIp, ipStr.c_str(), sizeof(dev.lastIp)) != 0) {
+                strncpy(dev.lastIp, ipStr.c_str(), sizeof(dev.lastIp) - 1);
+                dev.lastIp[sizeof(dev.lastIp) - 1] = '\0';
+            }
+            if (dev.state == PRESENCE_PRESENT) {
+                dev.lastSeenTime = now;
+                dev.verifyFailCount = 0;
+            }
+            netScanMatchedAt[i] = now;
+            break;
+        }
+        unlockPresence();
+    }
 }
 
 static void savePresenceConfigInternal() {
@@ -578,7 +633,9 @@ bool savePresenceConfigFromJson(const String& json) {
 static bool isCurrentTimeInQuietHours(const PresenceConfig& cfg);
 
 String getPresenceStatusJson() {
-    lockPresence();
+    if (!tryLockPresence(250)) {
+        return "{\"state\":\"away\",\"enabled\":false,\"busy\":true,\"devices\":[]}";
+    }
     DynamicJsonDocument doc(4096);
     unsigned long now = millis();
 
@@ -979,7 +1036,7 @@ void triggerNetworkScanAsync(bool forPresenceOnly) {
     if (netScanMutex == NULL) netScanMutex = xSemaphoreCreateMutex();
     netScanPresenceOnly = forPresenceOnly;
     netScanRunning = true;
-    BaseType_t ok = xTaskCreatePinnedToCore(networkScanTask, "NetScan", 6144, NULL, 1, NULL, 0);
+    BaseType_t ok = xTaskCreatePinnedToCore(networkScanTask, "NetScan", 8192, NULL, 1, NULL, 0);
     if (ok != pdPASS) {
         netScanRunning = false;
     }
@@ -1213,15 +1270,20 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
     //    Spans ~1.35s across 3 bursts (direct etharp_request + ICMP Ping + TCP SYN) to reliably wake
     //    sleeping Android / Honor / iOS phones across DTIM sleep intervals (up to 10 beacons).
     static const uint16_t probePorts[3] = {62078, 5353, 80};
+    unsigned long probeBudgetStart = millis();
     for (int attempt = 0; attempt < 3; attempt++) {
+        feedSystemWatchdog();
+        if (millis() - probeBudgetStart >= 2200UL) break;
         bool anyToProbe = false;
         for (uint8_t d = 0; d < cfg.deviceCount; d++) {
+            if (millis() - probeBudgetStart >= 2200UL) break;
             if (cfg.devices[d].enabled && !matchedFlags[d] && strlen(resolvedIps[d]) > 0) {
                 IPAddress tip;
                 if (tip.fromString(resolvedIps[d]) && tip != IPAddress(0,0,0,0) && tip != myIp) {
                     anyToProbe = true;
+                    feedSystemWatchdog();
                     safeArpSendRequest(tip);
-                    bool l3l4Alive = probeHostActiveL3L4(tip, probePorts[attempt], 450);
+                    bool l3l4Alive = probeHostActiveL3L4(tip, probePorts[attempt], 380);
 
                     uint8_t macOut[6];
                     if (safeArpFindMac(tip, macOut)) {
@@ -1290,35 +1352,27 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
 }
 
 void notifyPresenceClientIp(IPAddress clientIp) {
-    if (clientIp == IPAddress(0,0,0,0) || WiFi.status() != WL_CONNECTED) return;
-    uint8_t mac[6];
-    if (!safeArpFindMac(clientIp, mac)) return;
-
-    char mBuf[18];
-    snprintf(mBuf, sizeof(mBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
-             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    String ipStr = clientIp.toString();
-    unsigned long now = millis();
-
-    lockPresence();
-    for (uint8_t i = 0; i < currentConfig.deviceCount; i++) {
-        PresenceDevice& dev = currentConfig.devices[i];
-        if (!dev.enabled || strcasecmp(dev.mac, mBuf) != 0) continue;
-        if (ipStr.length() > 0 && strncmp(dev.lastIp, ipStr.c_str(), sizeof(dev.lastIp)) != 0) {
-            strncpy(dev.lastIp, ipStr.c_str(), sizeof(dev.lastIp) - 1);
-            dev.lastIp[sizeof(dev.lastIp) - 1] = '\0';
+    uint32_t rawIp = (uint32_t)clientIp;
+    if (rawIp == 0) return;
+    // Ultra-fast spinlock enqueue ONLY — never call LOCK_TCPIP_CORE() or blocking mutexes from AsyncTCP!
+    portENTER_CRITICAL(&pendingClientIpMux);
+    bool exists = false;
+    for (uint8_t i = 0; i < pendingClientIpCount; i++) {
+        if (pendingClientIps[i] == rawIp) {
+            exists = true;
+            break;
         }
-        if (dev.state == PRESENCE_PRESENT) {
-            dev.lastSeenTime = now;
-            dev.verifyFailCount = 0;
-        }
-        netScanMatchedAt[i] = now;
-        break;
     }
-    unlockPresence();
+    if (!exists && pendingClientIpCount < 8) {
+        pendingClientIps[pendingClientIpCount++] = rawIp;
+    }
+    portEXIT_CRITICAL(&pendingClientIpMux);
 }
 
 void updatePresenceManager() {
+    // Drain any client IPs queued from AsyncWebServer safely on SystemTask context
+    processPendingClientIps();
+
     // Use static working copy (only called from systemTask) to avoid 2.8 KB stack allocation
     static PresenceConfig cfg;
     lockPresence();

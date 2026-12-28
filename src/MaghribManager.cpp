@@ -730,9 +730,12 @@ void MaghribManager::checkAndTrigger() {
             clean.replace("\\", "/");
             while (clean.startsWith("/")) clean.remove(0, 1);
             String fullPath = "/" + clean;
-            lockSD();
-            bool exists = SD.exists(fullPath);
-            unlockSD();
+            bool exists = false;
+            if (isSDReady()) {
+                lockSD();
+                exists = SD.exists(fullPath);
+                unlockSD();
+            }
 
             if (!exists) {
                 LOG_E("MAGHRIB", "Pre-Maghrib alert file missing on SD: %s", fullPath.c_str());

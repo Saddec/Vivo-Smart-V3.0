@@ -1,4 +1,5 @@
 #include "SDManager.h"
+#include "SystemTask.h"
 #include <SD.h>
 #include <SPI.h>
 
@@ -6,7 +7,7 @@
 static const uint32_t sdPrimaryFreq = 10000000;   // 10MHz لأقصى توافقية مع مختلف أنواع الكروت والأسلاك
 static const uint32_t sdFallbackFreq = 4000000;   // 4MHz احتياطي فائق الاستقرار
 static const unsigned long sdRetryIntervalMs = 15000;
-static const unsigned long sdBackoffRetryIntervalMs = 120000; // 2 min backoff when no SD card is physically connected
+static const unsigned long sdBackoffRetryIntervalMs = 300000; // 5 min backoff when no SD card is physically connected
 static uint8_t sdConsecutiveFailures = 0;
 
 struct SDPinSet {
@@ -123,20 +124,26 @@ bool initSDCard(bool force) {
     SD.end();
 
     Serial.println("[SD] 🔄 Trying to mount SD Card...");
+    feedSystemWatchdog();
 
-    // محاولة أولى بتردد 10MHz
-    if (mountSD(activePins, sdPrimaryFreq)) {
-        sdInitialized = true;
-        sdConsecutiveFailures = 0;
-        Serial.printf("[SD] ✅ Card Mounted Successfully!\n");
-        Serial.printf("[SD] Type: %s | Size: %lu MB | Pins: CS=%u SCK=%u MISO=%u MOSI=%u (Freq: %lu Hz)\n",
-                      getSDCardTypeName(), (unsigned long)getSDTotalMB(),
-                      activePins.cs, activePins.sck, activePins.miso, activePins.mosi, (unsigned long)sdPrimaryFreq);
-        unlockSD();
-        return true;
+    // When no SD card has been detected for >= 2 consecutive attempts, do a single lightweight 4MHz probe
+    // instead of a slow double recoverHungSDCard + 10MHz/4MHz cycle while holding sdMutex.
+    if (force || sdConsecutiveFailures < 2) {
+        // محاولة أولى بتردد 10MHz
+        if (mountSD(activePins, sdPrimaryFreq)) {
+            sdInitialized = true;
+            sdConsecutiveFailures = 0;
+            Serial.printf("[SD] ✅ Card Mounted Successfully!\n");
+            Serial.printf("[SD] Type: %s | Size: %lu MB | Pins: CS=%u SCK=%u MISO=%u MOSI=%u (Freq: %lu Hz)\n",
+                          getSDCardTypeName(), (unsigned long)getSDTotalMB(),
+                          activePins.cs, activePins.sck, activePins.miso, activePins.mosi, (unsigned long)sdPrimaryFreq);
+            unlockSD();
+            return true;
+        }
+        feedSystemWatchdog();
     }
 
-    // محاولة ثانية بتردد احتياطي 4MHz فائق الاستقرار
+    // محاولة احتياطية بتردد 4MHz فائق الاستقرار
     if (mountSD(activePins, sdFallbackFreq)) {
         sdInitialized = true;
         sdConsecutiveFailures = 0;
@@ -146,6 +153,7 @@ bool initSDCard(bool force) {
         return true;
     }
 
+    feedSystemWatchdog();
     if (sdConsecutiveFailures < 250) sdConsecutiveFailures++;
     Serial.printf("[SD] ❌ SD Card failed: %s (failures=%u)\n", lastSdError.c_str(), sdConsecutiveFailures);
     unlockSD();

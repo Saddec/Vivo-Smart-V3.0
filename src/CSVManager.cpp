@@ -57,6 +57,7 @@ static void parseCsvLine(const String& line, DailyData& d) {
 
 static std::vector<DailyData> loadCsvFile(const String& filename) {
     std::vector<DailyData> data;
+    if (!isSDReady()) return data;
     lockSD();
     if (!SD.exists(filename)) {
         unlockSD();
@@ -89,6 +90,7 @@ std::vector<DailyData> CSVManager::loadMonth(int month, const String& filename) 
 
 void CSVManager::clearMonth(int month) {
     monthData[month].clear();
+    if (!isSDReady()) return;
     String fname = "/" + String(month < 10 ? "0" : "") + String(month) + ".csv";
     lockSD();
     if (SD.exists(fname)) SD.remove(fname);
@@ -102,6 +104,7 @@ DailyData CSVManager::getTodayData() {
     int month = t.tm_mon + 1;
     int day = t.tm_mday;
     if (monthData[month].empty()) {
+        if (!isSDReady()) return DailyData();
         String fname = "/" + String(month < 10 ? "0" : "") + String(month) + ".csv";
         lockSD();
         bool exists = SD.exists(fname);
@@ -197,6 +200,7 @@ void CSVManager::setEnabled(bool enable) {
 }
 
 bool CSVManager::saveUploadedCSV(int month, File file) {
+    if (!isSDReady()) return false;
     String fname = "/" + String(month < 10 ? "0" : "") + String(month) + ".csv";
     lockSD();
     if (SD.exists(fname)) SD.remove(fname);
@@ -217,7 +221,7 @@ std::vector<int> CSVManager::getLoadedMonths() {
     std::vector<int> months;
     for (int m = 1; m <= 12; m++) {
         if (!monthData[m].empty()) months.push_back(m);
-        else {
+        else if (isSDReady()) {
             String fname = "/" + String(m < 10 ? "0" : "") + String(m) + ".csv";
             lockSD();
             bool exists = SD.exists(fname);
@@ -230,6 +234,7 @@ std::vector<int> CSVManager::getLoadedMonths() {
 
 std::vector<int> CSVManager::getCalendarMonths(int year) {
     std::vector<int> months;
+    if (!isSDReady()) return months;
     String dirPath = getCalendarPath(year, 0);
     lockSD();
     if (SD.exists(dirPath)) {
@@ -261,6 +266,7 @@ std::vector<int> CSVManager::getCalendarMonths(int year) {
 }
 
 bool CSVManager::isCalendarMonthValid(int year, int month) {
+    if (!isSDReady()) return false;
     String fname = getCalendarPath(year, month);
     lockSD();
     if (!SD.exists(fname)) {
@@ -320,6 +326,9 @@ String CSVManager::getCalendarPath(int year, int month) {
     String city = prefs.getString("city", "Cairo");
     prefs.end();
     String primaryDir = getCalendarPath(year, 0, country, city);
+    if (!isSDReady()) {
+        return getCalendarPath(year, month, country, city);
+    }
     int lastSlash = primaryDir.lastIndexOf('/');
     String cityDir = (lastSlash > 0) ? primaryDir.substring(0, lastSlash) : "";
 

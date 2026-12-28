@@ -367,6 +367,7 @@ void CloudMqttManager::loop() {
         xSemaphoreGive(_mutex);
     }
     for (const String& payload : batch) {
+        feedSystemWatchdog();
         handleCommand(payload);
     }
 
@@ -702,6 +703,10 @@ void CloudMqttManager::handleHttpProxy(
             sdoc["time"] = getCurrentTimeStr();
             sdoc["greg"] = getCurrentDateStr();
             sdoc["hijri"] = PrayerTimesEngine::gregorianToHijri(time(nullptr));
+            sdoc["resetReason"] = getBootResetReasonStr();
+            sdoc["freeHeap"] = (uint32_t)ESP.getFreeHeap();
+            sdoc["minFreeHeap"] = (uint32_t)ESP.getMinFreeHeap();
+            sdoc["uptime"] = (uint32_t)(millis() / 1000UL);
             serializeJson(sdoc, respBody);
             httpCode = 200;
             handledDirectly = true;
@@ -787,13 +792,16 @@ void CloudMqttManager::handleHttpProxy(
 
         // Try 127.0.0.1 loopback first, fallback to WiFi.localIP() if needed
         for (int attempt = 0; attempt < 2; attempt++) {
+            feedSystemWatchdog();
             String hostAddr = (attempt == 0) ? String("127.0.0.1") : EthernetManager::getActiveIP();
             if (hostAddr.isEmpty() || hostAddr == "0.0.0.0") continue;
 
             WiFiClient localClient;
+            localClient.setTimeout(3);
             HTTPClient http;
             http.setReuse(false);
-            http.setTimeout(5000);
+            http.setConnectTimeout(2000);
+            http.setTimeout(3500);
             if (!http.begin(localClient, String("http://") + hostAddr + path)) {
                 continue;
             }
@@ -836,6 +844,7 @@ void CloudMqttManager::handleHttpProxy(
                     uint8_t buf[512];
                     unsigned long readStart = millis();
                     while ((http.connected() || stream->available() > 0) && (contentLen > 0 || contentLen == -1)) {
+                        feedSystemWatchdog();
                         size_t avail = stream->available();
                         if (avail > 0) {
                             size_t toRead = avail < sizeof(buf) ? avail : sizeof(buf);

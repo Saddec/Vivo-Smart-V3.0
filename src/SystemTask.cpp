@@ -28,6 +28,8 @@
 #include <math.h>
 #include <freertos/semphr.h>
 #include <HTTPClient.h>
+#include <esp_task_wdt.h>
+#include <esp_system.h>
 #include <WiFiClient.h>
 #include <DNSServer.h>
 
@@ -169,6 +171,30 @@ static void configureIPv6DnsBackup() {
     }
 }
 
+static volatile bool pendingNtpSyncFromEvent = false;
+
+void feedSystemWatchdog() {
+    if (esp_task_wdt_status(NULL) == ESP_OK) {
+        esp_task_wdt_reset();
+    }
+}
+
+const char* getBootResetReasonStr() {
+    switch (esp_reset_reason()) {
+        case ESP_RST_POWERON:   return "POWERON";
+        case ESP_RST_EXT:       return "EXTERNAL_RESET";
+        case ESP_RST_SW:        return "SOFTWARE_RESET";
+        case ESP_RST_PANIC:     return "PANIC_EXCEPTION";
+        case ESP_RST_INT_WDT:   return "INTERRUPT_WATCHDOG";
+        case ESP_RST_TASK_WDT:  return "TASK_WATCHDOG";
+        case ESP_RST_WDT:       return "OTHER_WATCHDOG";
+        case ESP_RST_DEEPSLEEP: return "DEEP_SLEEP_WAKE";
+        case ESP_RST_BROWNOUT:  return "BROWNOUT_POWER_DROP";
+        case ESP_RST_SDIO:      return "SDIO_RESET";
+        default:                return "UNKNOWN";
+    }
+}
+
 void setupWiFi() {
     static bool wifiEventsRegistered = false;
     if (!wifiEventsRegistered) {
@@ -178,13 +204,10 @@ void setupWiFi() {
                 WiFi.enableIpV6();
             } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP6) {
                 configureIPv6DnsBackup();
-                esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-                esp_ip6_addr_t ip6;
-                if (netif && esp_netif_get_ip6_global(netif, &ip6) == ESP_OK) {
-                    LOG_WF("WIFI", "Global IPv6 ready: " IPV6STR, IPV62STR(ip6));
-                    if (!isSystemTimeValid()) {
-                        syncTimeFromNTP();
-                    }
+                // NEVER call blocking syncTimeFromNTP()/LOG_WF() inside sys_evt callback (small 3KB stack!).
+                // Defer to SystemTask via lightweight flag.
+                if (!isSystemTimeValid()) {
+                    pendingNtpSyncFromEvent = true;
                 }
             }
         });
@@ -217,6 +240,7 @@ void setupWiFi() {
     WiFi.enableIpV6();
     int tries = 0;
     while (WiFi.status() != WL_CONNECTED && !ethernetManager.isConnected() && tries < 30) {
+        feedSystemWatchdog();
         ethernetManager.loop();
         vTaskDelay(500 / portTICK_PERIOD_MS);
         tries++;
@@ -610,8 +634,10 @@ bool syncTimeFromHttp() {
     const char* headerKeys[] = {"Date"};
 
     for (int i = 0; i < 3; i++) {
+        feedSystemWatchdog();
         HTTPClient http;
-        http.setTimeout(3500);
+        http.setConnectTimeout(2500);
+        http.setTimeout(3000);
         http.collectHeaders(headerKeys, 1);
         if (http.begin(endpoints[i])) {
             int code = http.GET();
@@ -1208,14 +1234,25 @@ void systemTask(void *pvParameters) {
     initPresenceManager();
 
     systemReadyAtMs = millis();
+    esp_task_wdt_add(NULL);
+    LOG_SYS("SYSTEM", "Task Watchdog enabled (30s) on SystemTask. FreeHeap=%lu", (unsigned long)ESP.getFreeHeap());
+
+    static unsigned long lowHeapSinceMs = 0;
 
     for (;;) {
+        feedSystemWatchdog();
         updateLEDTask();
         maintainWiFi();
+        if (pendingNtpSyncFromEvent) {
+            pendingNtpSyncFromEvent = false;
+            if (EthernetManager::isAnyNetworkConnected() && !isSystemTimeValid()) {
+                syncTimeFromNTP();
+            }
+        }
         if (shouldRetrySDCard() && audioManager.getState() == AUDIO_IDLE) {
             static uint8_t sdRetryLogCount = 0;
             if (sdRetryLogCount < 2) {
-                LOG_SYS("SYSTEM", "SD card not detected (%s) — backing off background checks to 2m", getLastSDError().c_str());
+                LOG_SYS("SYSTEM", "SD card not detected (%s) — backing off background checks", getLastSDError().c_str());
                 sdRetryLogCount++;
             }
             if (initSDCard(false)) {
@@ -1223,6 +1260,7 @@ void systemTask(void *pvParameters) {
                 LOG_SYS("SYSTEM", "SD card mounted successfully");
             }
         }
+        feedSystemWatchdog();
         checkPrayerTimes();
         checkGpioSchedules();
         scheduler.checkAndTrigger();
@@ -1230,14 +1268,31 @@ void systemTask(void *pvParameters) {
             maghribManager.checkAndTrigger();
         }
         checkEidSchedule();
+        feedSystemWatchdog();
         updatePresenceManager();
+        feedSystemWatchdog();
         ddnsManager.loop();
         cloudMqttManager.loop();
+        feedSystemWatchdog();
         if (!startupAlertQueued && millis() - systemReadyAtMs >= startupAlertDelayMs) {
             startupAlertQueued = true;
             playStartupAlert();
         }
+        // Self-healing low-heap guard: recover cleanly if free internal heap stays critically low (<12KB) for 30s
+        if (audioManager.getState() == AUDIO_IDLE && ESP.getFreeHeap() < 12000) {
+            if (lowHeapSinceMs == 0) {
+                lowHeapSinceMs = millis();
+            } else if (millis() - lowHeapSinceMs >= 30000UL) {
+                LOG_C("SYSTEM", "Critical low heap (%lu B) for 30s — rebooting cleanly to prevent freeze",
+                      (unsigned long)ESP.getFreeHeap());
+                vTaskDelay(pdMS_TO_TICKS(300));
+                ESP.restart();
+            }
+        } else {
+            lowHeapSinceMs = 0;
+        }
         for (int step = 0; step < 33; ++step) {
+            feedSystemWatchdog();
             checkGPIOInputs();
             checkOutputTimers();
             if (setupApActive) {

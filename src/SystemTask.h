@@ -19,6 +19,8 @@ bool isSystemTimeValid();
 String getCurrentTimeStr();
 String getCurrentDateStr();
 void forcePrayerRecalc();
+void feedSystemWatchdog();
+const char* getBootResetReasonStr();
 
 extern PrayerTimesResult todayPrayer;
 extern PrayerConfig currentPrayerConfig;

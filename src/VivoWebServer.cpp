@@ -676,8 +676,10 @@ static bool downloadCalendarMonth(int year, int month, const String& country, co
 
         WiFiClientSecure client;
         client.setInsecure();
+        client.setTimeout(6);
 
         HTTPClient http;
+        http.setConnectTimeout(4000);
         http.setTimeout(12000);
         http.useHTTP10(true);
         http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
@@ -1191,10 +1193,14 @@ void startWebServer() {
         doc["netMode"] = EthernetManager::getActiveNetworkMode();
         doc["ip"] = EthernetManager::getActiveIP();
         
-        // Include clock & date fields directly to optimize API calls
+        // Include clock, date, and health diagnostics directly to optimize API calls
         doc["time"] = getCurrentTimeStr();
         doc["greg"] = getCurrentDateStr();
         doc["hijri"] = PrayerTimesEngine::gregorianToHijri(time(nullptr));
+        doc["resetReason"] = getBootResetReasonStr();
+        doc["freeHeap"] = (uint32_t)ESP.getFreeHeap();
+        doc["minFreeHeap"] = (uint32_t)ESP.getMinFreeHeap();
+        doc["uptime"] = (uint32_t)(millis() / 1000UL);
         
         sendJson(request, doc);
     });
@@ -1340,7 +1346,9 @@ void startWebServer() {
             wifiConnectPending = true;
             wifiConnectSsid = ssid;
             wifiConnectPass = pass;
-            xTaskCreatePinnedToCore(wifiConnectTask, "WifiConnect", 4096, NULL, 2, NULL, 0);
+            if (xTaskCreatePinnedToCore(wifiConnectTask, "WifiConnect", 6144, NULL, 2, NULL, 0) != pdPASS) {
+                wifiConnectPending = false;
+            }
         }
 
         DynamicJsonDocument doc(384);
@@ -2745,7 +2753,7 @@ void startWebServer() {
             xTaskCreatePinnedToCore([](void*){
                 syncTimeFromNTP();
                 vTaskDelete(NULL);
-            }, "NtpSync", 4096, NULL, 2, NULL, 0);
+            }, "NtpSync", 8192, NULL, 2, NULL, 0);
         }
         sendOk(request);
     });

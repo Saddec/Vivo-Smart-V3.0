@@ -102,7 +102,9 @@ void DDNSManager::loop() {
         if (_lastUpdate == 0 || (millis() - _lastUpdate >= UPDATE_INTERVAL)) {
             _lastUpdate = millis();
             _ddnsTaskRunning = true;
-            xTaskCreatePinnedToCore(ddnsTaskEntry, "DdnsUpd", 6144, this, 1, NULL, 0);
+            if (xTaskCreatePinnedToCore(ddnsTaskEntry, "DdnsUpd", 12288, this, 1, NULL, 0) != pdPASS) {
+                _ddnsTaskRunning = false;
+            }
         }
     }
 
@@ -110,7 +112,9 @@ void DDNSManager::loop() {
         if (_lastTgPoll == 0 || (millis() - _lastTgPoll >= TG_POLL_INTERVAL)) {
             _lastTgPoll = millis();
             _tgTaskRunning = true;
-            xTaskCreatePinnedToCore(tgTaskEntry, "TgPoll", 8192, this, 1, NULL, 0);
+            if (xTaskCreatePinnedToCore(tgTaskEntry, "TgPoll", 12288, this, 1, NULL, 0) != pdPASS) {
+                _tgTaskRunning = false;
+            }
         }
     }
 }
@@ -175,7 +179,9 @@ void DDNSManager::performUpdate() {
     {
         WiFiClientSecure secureClient;
         secureClient.setInsecure();
+        secureClient.setTimeout(5);
         HTTPClient http;
+        http.setConnectTimeout(3500);
         http.setTimeout(5000);
         if (http.begin(secureClient, url)) {
             if (authEncoded.length() > 0) {
@@ -194,7 +200,9 @@ void DDNSManager::performUpdate() {
     // Fallback to HTTP for No-IP if HTTPS fails
     if (httpCode <= 0 && _provider == "noip") {
         WiFiClient client;
+        client.setTimeout(4);
         HTTPClient http;
+        http.setConnectTimeout(3000);
         http.setTimeout(4000);
         String httpUrl = url;
         httpUrl.replace("https://", "http://");
@@ -297,7 +305,9 @@ bool DDNSManager::sendTelegramMessage(const String& chatId, const String& text) 
     if (_tgToken.length() < 10 || chatId.length() == 0) return false;
     WiFiClientSecure client;
     client.setInsecure();
+    client.setTimeout(5);
     HTTPClient http;
+    http.setConnectTimeout(3500);
     http.setTimeout(4500);
     String url = "https://api.telegram.org/bot" + _tgToken + "/sendMessage";
     if (!http.begin(client, url)) return false;
@@ -427,7 +437,9 @@ void DDNSManager::pollTelegram() {
 
     WiFiClientSecure client;
     client.setInsecure();
+    client.setTimeout(5);
     HTTPClient http;
+    http.setConnectTimeout(3500);
     http.setTimeout(4500);
     String url = "https://api.telegram.org/bot" + _tgToken + "/getUpdates?timeout=0&limit=3";
     if (_tgLastUpdateId > 0) {
