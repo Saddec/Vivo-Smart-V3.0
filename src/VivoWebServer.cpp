@@ -5,6 +5,7 @@
 #include "GPIOManager.h"
 #include "EidMode.h"
 #include "MaghribManager.h"
+#include "EthernetManager.h"
 #include "SystemTask.h"
 #include "CSVManager.h"
 #include "SDManager.h"
@@ -667,7 +668,7 @@ static bool downloadCalendarMonth(int year, int month, const String& country, co
     if (normCountry == "مصر") normCountry = "Egypt";
     if (normCity == "القاهرة") normCity = "Cairo";
 
-    if (WiFi.status() == WL_CONNECTED) {
+    if (EthernetManager::isAnyNetworkConnected()) {
         String url = "https://api.aladhan.com/v1/calendarByCity/" + String(year) + "/" + String(month) +
                      "?city=" + httpUrlEncode(normCity) +
                      "&country=" + httpUrlEncode(normCountry) +
@@ -1183,7 +1184,12 @@ void startWebServer() {
         doc["eidMode"] = isEidMode();
         doc["status_text"] = isPlaying ? audioManager.getAudioDescription() : "متوقف";
         doc["wifi"] = WiFi.status() == WL_CONNECTED;
-        doc["ip"] = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
+        doc["eth"] = ethernetManager.isConnected();
+        doc["ethDetected"] = ethernetManager.isDetected();
+        doc["ethLink"] = ethernetManager.isLinkUp();
+        doc["ethIp"] = ethernetManager.ipString();
+        doc["netMode"] = EthernetManager::getActiveNetworkMode();
+        doc["ip"] = EthernetManager::getActiveIP();
         
         // Include clock & date fields directly to optimize API calls
         doc["time"] = getCurrentTimeStr();
@@ -1365,9 +1371,16 @@ void startWebServer() {
         }
         Preferences prefs;
         prefs.begin("network", true);
-        doc["connected"] = connected;
+        doc["connected"] = connected || ethernetManager.isConnected();
+        doc["wifiConnected"] = connected;
+        doc["ethDetected"] = ethernetManager.isDetected();
+        doc["ethLink"] = ethernetManager.isLinkUp();
+        doc["ethConnected"] = ethernetManager.isConnected();
+        doc["ethIp"] = ethernetManager.ipString();
+        doc["ethMac"] = ethernetManager.macString();
+        doc["netMode"] = EthernetManager::getActiveNetworkMode();
         doc["ssid"] = connected ? WiFi.SSID() : "";
-        doc["ip"] = connected ? WiFi.localIP().toString() : "";
+        doc["ip"] = EthernetManager::getActiveIP();
         doc["ipv6"] = ipv6Str;
         doc["apIp"] = (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA) ? WiFi.softAPIP().toString() : "";
         doc["dhcp"] = prefs.getBool("dhcp", false);
@@ -2192,13 +2205,24 @@ void startWebServer() {
         sendOk(request);
     });
     server.on("/api/maghrib/offset", HTTP_GET, [](AsyncWebServerRequest *request) {
-        DynamicJsonDocument doc(128);
+        DynamicJsonDocument doc(256);
         doc["offset"] = maghribManager.getOffset();
+        doc["offsetSec"] = maghribManager.getOffsetSec();
         sendJson(request, doc);
     });
     server.on("/api/maghrib/offset", HTTP_POST, [](AsyncWebServerRequest *request) {
-        maghribManager.setOffset(postValue(request, "offset", "1").toInt());
+        if (request->hasParam("offsetSec", true) || request->hasParam("offsetSec")) {
+            maghribManager.setOffsetSec(postValue(request, "offsetSec", "30").toInt());
+        } else {
+            maghribManager.setOffset(postValue(request, "offset", "1").toInt());
+        }
         sendOk(request);
+    });
+    server.on("/api/maghrib/duration", HTTP_GET, [](AsyncWebServerRequest *request) {
+        String file = request->hasParam("file") ? urlDecode(request->getParam("file")->value()) : "";
+        int ovOff = request->hasParam("offsetSec") ? request->getParam("offsetSec")->value().toInt() : -1;
+        int ovLoop = request->hasParam("loop") ? request->getParam("loop")->value().toInt() : 0;
+        request->send(200, "application/json", maghribManager.getFileDurationPreviewJson(file, ovOff, ovLoop));
     });
 
     // ---- Presence Manager Endpoints ----

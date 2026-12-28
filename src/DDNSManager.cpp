@@ -1,5 +1,6 @@
 // DDNSManager.cpp
 #include "DDNSManager.h"
+#include "EthernetManager.h"
 #include "SystemTask.h"
 #include "AudioTask.h"
 #include "EidMode.h"
@@ -18,7 +19,7 @@
 DDNSManager ddnsManager;
 
 String DDNSManager::getGlobalIPv6() {
-    if (WiFi.status() != WL_CONNECTED) return "";
+    if (!EthernetManager::isAnyNetworkConnected()) return "";
     esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
     esp_ip6_addr_t ip6;
     if (netif && esp_netif_get_ip6_global(netif, &ip6) == ESP_OK) {
@@ -92,7 +93,7 @@ void DDNSManager::tgTaskEntry(void* param) {
 }
 
 void DDNSManager::loop() {
-    if (WiFi.status() != WL_CONNECTED) return;
+    if (!EthernetManager::isAnyNetworkConnected()) return;
 
     // Don't interrupt active audio playback with heavy TLS handshakes unless necessary
     bool audioIdle = (audioManager.getState() == AUDIO_IDLE);
@@ -256,7 +257,7 @@ String DDNSManager::getStatusJson() {
     doc["response"] = _lastResponse;
     doc["lastUpdateTime"] = _lastUpdateTime;
     doc["globalIPv6"] = ipv6;
-    doc["localIPv4"] = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : "";
+    doc["localIPv4"] = EthernetManager::isAnyNetworkConnected() ? EthernetManager::getActiveIP() : "";
     String json;
     serializeJson(doc, json);
     return json;

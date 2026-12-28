@@ -5,6 +5,7 @@
 #include "GPIOManager.h"
 #include "EidMode.h"
 #include "MaghribManager.h"
+#include "EthernetManager.h"
 #include "VivoWebServer.h"
 #include "LEDManager.h"
 #include "CSVManager.h"
@@ -156,6 +157,10 @@ static void stopSetupAp() {
     }
 }
 
+void stopSetupApIfRunning() {
+    stopSetupAp();
+}
+
 // ---------- WiFi ----------
 static void configureIPv6DnsBackup() {
     ip_addr_t dns6;
@@ -185,6 +190,8 @@ void setupWiFi() {
         });
     }
     WiFi.mode(WIFI_STA);
+    // Probe and start integrated W5500 wired Ethernet (SPI3) if present on Rev 6.0 PCB
+    bool ethPresent = ethernetManager.begin();
     Preferences prefs;
     prefs.begin("network", true);
     bool useStatic = prefs.getBool("dhcp", false) == false;
@@ -209,8 +216,21 @@ void setupWiFi() {
     WiFi.begin(ssid.c_str(), pass.c_str());
     WiFi.enableIpV6();
     int tries = 0;
-    while (WiFi.status() != WL_CONNECTED && tries < 30) { vTaskDelay(500 / portTICK_PERIOD_MS); tries++; }
-    if (WiFi.status() == WL_CONNECTED) {
+    while (WiFi.status() != WL_CONNECTED && !ethernetManager.isConnected() && tries < 30) {
+        ethernetManager.loop();
+        vTaskDelay(500 / portTICK_PERIOD_MS);
+        tries++;
+    }
+    ethernetManager.loop();
+    if (ethernetManager.isConnected()) {
+        setLedState(LED_WIFI_OK);
+        LOG_SYS("NET", "Wired Ethernet online at boot (IP: %s). Wi-Fi remains active for Auto-Failover.",
+                ethernetManager.ipString().c_str());
+        if (WiFi.status() == WL_CONNECTED) {
+            lastWifiConnected = true;
+            wifiConnectedAt = millis();
+        }
+    } else if (WiFi.status() == WL_CONNECTED) {
         WiFi.setSleep(false);
         esp_wifi_set_ps(WIFI_PS_NONE);
         WiFi.enableIpV6();
@@ -219,6 +239,20 @@ void setupWiFi() {
         lastWifiConnected = true;
         wifiConnectedAt = millis();
         LOG_WF("WIFI", "Connected to WiFi successfully. IP: %s", WiFi.localIP().toString().c_str());
+    } else if (ethPresent && ethernetManager.isLinkUp()) {
+        // Cable is physically plugged in and DHCP is still negotiating — wait briefly before starting AP
+        for (int ew = 0; ew < 10 && !ethernetManager.isConnected(); ew++) {
+            ethernetManager.loop();
+            vTaskDelay(300 / portTICK_PERIOD_MS);
+        }
+        if (ethernetManager.isConnected()) {
+            setLedState(LED_WIFI_OK);
+        } else {
+            setLedState(LED_ERROR);
+            LOG_W("WIFI", "Failed to connect to SSID: %s, starting Setup AP", ssid.c_str());
+            startSetupAp();
+            wifiDisconnectedAt = millis();
+        }
     } else {
         setLedState(LED_ERROR);
         LOG_W("WIFI", "Failed to connect to SSID: %s, starting Setup AP", ssid.c_str());
@@ -228,6 +262,8 @@ void setupWiFi() {
 }
 
 void maintainWiFi() {
+    ethernetManager.loop();
+    bool ethUp = ethernetManager.isConnected();
     bool connected = WiFi.status() == WL_CONNECTED;
     unsigned long nowMs = millis();
     static unsigned long lastHardReconnect = 0;
@@ -235,6 +271,31 @@ void maintainWiFi() {
 
     if (setupApActive) {
         dnsServer.processNextRequest();
+    }
+
+    if (ethUp) {
+        if (setupApActive && WiFi.softAPgetStationNum() == 0) {
+            stopSetupAp();
+        }
+        static unsigned long lastEthNtpCheck = 0;
+        if (!isSystemTimeValid()) {
+            if (nowMs - lastEthNtpCheck >= 15000 || lastEthNtpCheck == 0) {
+                lastEthNtpCheck = nowMs;
+                syncTimeFromNTP();
+            }
+        } else {
+            if (nowMs - lastEthNtpCheck >= 43200000) {
+                lastEthNtpCheck = nowMs;
+                syncTimeFromNTP();
+            }
+            if (nowMs - lastTimeSave >= 300000 || lastTimeSave == 0) {
+                lastTimeSave = nowMs;
+                saveTimeBackupToNVS();
+            }
+        }
+        // Keep Wi-Fi state tracked quietly in background for failover without triggering AP
+        lastWifiConnected = connected;
+        return;
     }
 
     if (connected) {
@@ -538,7 +599,7 @@ static bool setSystemEpoch(time_t epoch, const char *source) {
 }
 
 bool syncTimeFromHttp() {
-    if (WiFi.status() != WL_CONNECTED) return false;
+    if (!EthernetManager::isAnyNetworkConnected()) return false;
 
     const char* endpoints[] = {
         "http://connectivitycheck.gstatic.com/generate_204",
@@ -857,7 +918,7 @@ void checkPrayerTimes() {
             prefs.end();
 
             PrayerTimesResult online;
-            bool allowOnlineFetch = millis() > onlinePrayerStartupDelayMs && WiFi.status() == WL_CONNECTED && audioManager.getState() == AUDIO_IDLE;
+            bool allowOnlineFetch = millis() > onlinePrayerStartupDelayMs && EthernetManager::isAnyNetworkConnected() && audioManager.getState() == AUDIO_IDLE;
             if (allowOnlineFetch && PrayerTimesEngine::fetchOnline(country, city, now, currentPrayerConfig, online)) {
                 PrayerTimesEngine::applyDailyOffsets(online, now);
                 online.source = "انترنت";
@@ -950,8 +1011,8 @@ void checkPrayerTimes() {
 
     // Stop playing audio 15 seconds before any upcoming Adhan
     for (int i = 0; i < 5; i++) {
-        if (i == 3 && maghribManager.shouldSkipAdhan()) {
-            // User disabled Maghrib Adhan: let pre-Maghrib audio/radio continue playing smoothly
+        if (i == 3 && (maghribManager.shouldSkipAdhan() || maghribManager.isMaghribAlertActive())) {
+            // MaghribManager enforces its own exact stop-before-Maghrib second (or lets audio continue if skipAdhan)
             continue;
         }
         if (isFridayDual && i == 1) {
@@ -1131,7 +1192,7 @@ void systemTask(void *pvParameters) {
 
     initLED(); setLedState(LED_BOOTING);
     setupWiFi();
-    if (WiFi.status() == WL_CONNECTED) {
+    if (EthernetManager::isAnyNetworkConnected()) {
         syncTimeFromNTP();
     } else {
         applyConfiguredTimezone();

@@ -1448,14 +1448,27 @@
     <div id="tab-maghrib" class="tab">
       <h1><i class="fas fa-sun"></i> تنبيهات وإذاعات صلاة المغرب</h1>
       
-      <!-- إعدادات مواعيد المغرب -->
+      <!-- إعدادات وقت الإيقاف قبل أذان المغرب (دقائق + ثواني) -->
       <div class="glass-card" style="margin-bottom:20px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:15px;">
-        <div style="flex:1; min-width:260px;">
-          <label style="display:block; margin-bottom:6px; font-weight:bold; font-size:14px;"><i class="fas fa-clock" style="color:#00f2fe;"></i> وقت بدء التنبيه قبل أذان المغرب (بالدقائق)</label>
-          <div style="display:flex; align-items:center; gap:10px;">
-            <input type="number" id="maghribOffset" value="1" min="0" max="180" style="margin:0; width:120px; height:42px; text-align:center; font-size:16px; font-weight:bold;">
-            <span style="font-size:13px; color:rgba(255,255,255,0.7);">دقيقة قبل موعد الأذان (مثال: 15 لبدء الإذاعة قبل المغرب بربع ساعة)</span>
+        <div style="flex:1; min-width:280px;">
+          <label style="display:block; margin-bottom:6px; font-weight:bold; font-size:14px;">
+            <i class="fas fa-clock" style="color:#00f2fe;"></i> وقت إيقاف الملف تلقائياً قبل أذان المغرب (دقيقة : ثانية)
+          </label>
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <input type="number" id="maghribOffsetMin" value="0" min="0" max="120" oninput="onMaghribOffsetChanged()" style="margin:0; width:82px; height:42px; text-align:center; font-size:16px; font-weight:bold;">
+            <span style="font-size:13px; color:rgba(255,255,255,0.8);">دقيقة</span>
+            <input type="number" id="maghribOffsetSec" value="30" min="0" max="59" oninput="onMaghribOffsetChanged()" style="margin:0; width:82px; height:42px; text-align:center; font-size:16px; font-weight:bold;">
+            <span style="font-size:13px; color:rgba(255,255,255,0.8);">ثانية قبل المغرب</span>
           </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:8px;">
+            <button type="button" class="btn btn-secondary" onclick="setMaghribOffsetPreset(15)" style="padding:4px 10px; font-size:12px;">15 ثانية</button>
+            <button type="button" class="btn btn-secondary" onclick="setMaghribOffsetPreset(30)" style="padding:4px 10px; font-size:12px;">نصف دقيقة (30ث)</button>
+            <button type="button" class="btn btn-secondary" onclick="setMaghribOffsetPreset(60)" style="padding:4px 10px; font-size:12px;">1 دقيقة</button>
+            <button type="button" class="btn btn-secondary" onclick="setMaghribOffsetPreset(120)" style="padding:4px 10px; font-size:12px;">2 دقيقة</button>
+          </div>
+          <small id="maghribSummaryBanner" style="display:block; margin-top:8px; font-size:12px; color:#00f2fe;">
+            يقوم الجهاز تلقائياً بحساب مدة الملف الصوتي وبدء تشغيله قبل المغرب بمقدار (مدة الملف + وقت الإيقاف) ثم إيقافه تلقائياً بدقة قبل الأذان.
+          </small>
         </div>
         <div style="display:flex; gap:10px; align-items:center;">
           <button class="btn btn-save" type="button" onclick="saveMaghribAlerts()" style="padding:11px 24px; font-size:14px; display:inline-flex; align-items:center; gap:8px;">

@@ -1,4 +1,5 @@
 #include "CloudMqttManager.h"
+#include "EthernetManager.h"
 #include "VivoWebServer.h"
 #include "SystemTask.h"
 #include "AudioTask.h"
@@ -333,7 +334,7 @@ void CloudMqttManager::loop() {
         return;
     }
 
-    if (WiFi.status() != WL_CONNECTED) {
+    if (!EthernetManager::isAnyNetworkConnected()) {
         return;
     }
 
@@ -416,8 +417,12 @@ String CloudMqttManager::buildStateJson() {
     doc["hijri"] = PrayerTimesEngine::gregorianToHijri(time(nullptr));
     doc["uptime"] = (uint32_t)(millis() / 1000);
     doc["freeHeap"] = ESP.getFreeHeap();
-    doc["ip"] = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
+    doc["ip"] = EthernetManager::getActiveIP();
     doc["ssid"] = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : "";
+    doc["eth"] = ethernetManager.isConnected();
+    doc["ethIp"] = ethernetManager.ipString();
+    doc["ethLink"] = ethernetManager.isLinkUp();
+    doc["netMode"] = EthernetManager::getActiveNetworkMode();
 
     doc["playing"] = isPlaying;
     doc["state"] = (int)audioManager.getState();
@@ -688,7 +693,12 @@ void CloudMqttManager::handleHttpProxy(
             sdoc["eidMode"] = isEidMode();
             sdoc["status_text"] = isPlaying ? audioManager.getAudioDescription() : "متوقف";
             sdoc["wifi"] = WiFi.status() == WL_CONNECTED;
-            sdoc["ip"] = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
+            sdoc["eth"] = ethernetManager.isConnected();
+            sdoc["ethIp"] = ethernetManager.ipString();
+            sdoc["ethLink"] = ethernetManager.isLinkUp();
+            sdoc["ethDetected"] = ethernetManager.isDetected();
+            sdoc["netMode"] = EthernetManager::getActiveNetworkMode();
+            sdoc["ip"] = EthernetManager::getActiveIP();
             sdoc["time"] = getCurrentTimeStr();
             sdoc["greg"] = getCurrentDateStr();
             sdoc["hijri"] = PrayerTimesEngine::gregorianToHijri(time(nullptr));
@@ -777,7 +787,7 @@ void CloudMqttManager::handleHttpProxy(
 
         // Try 127.0.0.1 loopback first, fallback to WiFi.localIP() if needed
         for (int attempt = 0; attempt < 2; attempt++) {
-            String hostAddr = (attempt == 0) ? String("127.0.0.1") : WiFi.localIP().toString();
+            String hostAddr = (attempt == 0) ? String("127.0.0.1") : EthernetManager::getActiveIP();
             if (hostAddr.isEmpty() || hostAddr == "0.0.0.0") continue;
 
             WiFiClient localClient;

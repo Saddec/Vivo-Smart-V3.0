@@ -3162,6 +3162,105 @@ function clearPlaylist() {
   renderPlaylist();
 }
 
+let maghribTodayTimeStr = '';
+let maghribCachedDurations = {};
+
+function getMaghribOffsetTotalSec() {
+  const mins = Math.max(0, parseInt($('maghribOffsetMin')?.value || '0', 10) || 0);
+  const secs = Math.max(0, Math.min(59, parseInt($('maghribOffsetSec')?.value || '0', 10) || 0));
+  return mins * 60 + secs;
+}
+
+function setMaghribOffsetPreset(totalSec) {
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  if ($('maghribOffsetMin')) $('maghribOffsetMin').value = m;
+  if ($('maghribOffsetSec')) $('maghribOffsetSec').value = s;
+  onMaghribOffsetChanged();
+}
+
+function formatDurationHMS(sec) {
+  sec = Math.max(0, parseInt(sec || 0, 10));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const pad = (v) => String(v).padStart(2, '0');
+  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+function computeClockMinusSec(hhmm, minusSec) {
+  if (!hhmm || !hhmm.includes(':')) return '';
+  const parts = hhmm.split(':').map(Number);
+  let total = parts[0] * 3600 + parts[1] * 60 + (parts[2] || 0) - minusSec;
+  total = ((total % 86400) + 86400) % 86400;
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (v) => String(v).padStart(2, '0');
+  return `${pad(h)}:${pad(m)}:${pad(s)}`;
+}
+
+function updateMaghribDayBadge(index, durSec) {
+  const el = $(`maghribCalcInfo_${index}`);
+  if (!el) return;
+  const isRadio = $(`maghribType_${index}`)?.value === '1';
+  const loopMin = parseInt($(`maghribLoop_${index}`)?.value || '0', 10) || 0;
+  const offsetSec = getMaghribOffsetTotalSec();
+  const playSec = isRadio ? ((loopMin > 0 ? loopMin : 15) * 60) : (loopMin > 0 ? loopMin * 60 : (durSec || 0));
+
+  if (!maghribTodayTimeStr) {
+    el.innerHTML = durSec > 0 ? `⏱️ مدة الملف: <b>${formatDurationHMS(durSec)}</b> — الإيقاف قبل المغرب بـ <b>${formatDurationHMS(offsetSec)}</b>` : 'اختر ملفاً صوتياً لحساب موعد البدء والإيقاف التلقائي';
+    return;
+  }
+  const stopStr = computeClockMinusSec(maghribTodayTimeStr, offsetSec);
+  if (playSec > 0) {
+    const startStr = computeClockMinusSec(maghribTodayTimeStr, offsetSec + playSec);
+    el.innerHTML = `${isRadio ? '📻 مدة البث' : '⏱️ مدة الملف'}: <b>${formatDurationHMS(playSec)}</b> &nbsp;|&nbsp; ▶️ البدء التلقائي: <b style="color:#2ecc71;">${startStr}</b> &nbsp;|&nbsp; ⏹️ الإيقاف التلقائي: <b style="color:#f1c40f;">${stopStr}</b> (قبل المغرب بـ ${offsetSec}ث)`;
+  } else {
+    el.innerHTML = `⏹️ الإيقاف قبل المغرب: <b>${stopStr}</b> — اختر ملفاً لحساب وقت البدء`;
+  }
+}
+
+function onMaghribOffsetChanged() {
+  const offsetSec = getMaghribOffsetTotalSec();
+  const banner = $('maghribSummaryBanner');
+  if (banner && maghribTodayTimeStr) {
+    const stopStr = computeClockMinusSec(maghribTodayTimeStr, offsetSec);
+    banner.innerHTML = `🌇 أذان المغرب اليوم: <b>${maghribTodayTimeStr}:00</b> &nbsp;|&nbsp; ⏹️ وقت الإيقاف التلقائي: <b style="color:#f1c40f;">${stopStr}</b> (قبل المغرب بـ <b>${formatDurationHMS(offsetSec)}</b>) — يبدأ كل ملف تلقائياً قبل وقت الإيقاف بمقدار مدته.`;
+  }
+  for (let i = 0; i < 7; i++) {
+    const file = $(`maghribFile_${i}`)?.value || '';
+    updateMaghribDayBadge(i, maghribCachedDurations[file] || 0);
+  }
+}
+
+function fetchMaghribFileDuration(index) {
+  const isRadio = $(`maghribType_${index}`)?.value === '1';
+  if (isRadio) {
+    updateMaghribDayBadge(index, 0);
+    return;
+  }
+  const file = $(`maghribFile_${index}`)?.value || '';
+  if (!file) {
+    updateMaghribDayBadge(index, 0);
+    return;
+  }
+  if (maghribCachedDurations[file] > 0) {
+    updateMaghribDayBadge(index, maghribCachedDurations[file]);
+    return;
+  }
+  const offsetSec = getMaghribOffsetTotalSec();
+  const loopMin = parseInt($(`maghribLoop_${index}`)?.value || '0', 10) || 0;
+  apiGet(`/api/maghrib/duration?file=${encodeURIComponent(file)}&offsetSec=${offsetSec}&loop=${loopMin}`, {})
+    .then((res) => {
+      const dur = parseInt(res?.durationSec || 0, 10);
+      if (dur > 0) maghribCachedDurations[file] = dur;
+      if (res?.todayMaghrib) maghribTodayTimeStr = res.todayMaghrib;
+      updateMaghribDayBadge(index, dur);
+    })
+    .catch(() => updateMaghribDayBadge(index, 0));
+}
+
 function saveMaghribOffset() {
   saveMaghribAlerts();
 }
@@ -3178,6 +3277,7 @@ function toggleMaghribType(index) {
   const radioContainer = $(`maghribRadioRow_${index}`);
   if (fileContainer) fileContainer.style.display = isRadio ? 'none' : 'block';
   if (radioContainer) radioContainer.style.display = isRadio ? 'block' : 'none';
+  fetchMaghribFileDuration(index);
 }
 
 function testMaghribItem(index) {
@@ -3201,9 +3301,12 @@ function loadMaghribAlerts() {
     const isRootObj = data && typeof data === 'object' && !Array.isArray(data);
     const alerts = isRootObj ? (data.alerts || []) : (Array.isArray(data) ? data : []);
     
-    if ($('maghribOffset') && isRootObj && data.offset !== undefined) {
-      $('maghribOffset').value = data.offset;
-    }
+    const offsetSec = (isRootObj && data.offsetSec !== undefined)
+      ? parseInt(data.offsetSec, 10)
+      : ((isRootObj && data.offset !== undefined) ? parseInt(data.offset, 10) * 60 : 30);
+    if ($('maghribOffsetMin')) $('maghribOffsetMin').value = Math.floor(offsetSec / 60);
+    if ($('maghribOffsetSec')) $('maghribOffsetSec').value = offsetSec % 60;
+    if (isRootObj && data.todayMaghrib) maghribTodayTimeStr = data.todayMaghrib;
 
     const radios = getAvailableRadiosList();
     const audioFiles = (appState.files || []).filter(f => !f.isDirectory && !String(f.name || '').startsWith('prayer_csv/') && /\.(mp3|wav)$/i.test(f.name || ''));
@@ -3211,8 +3314,9 @@ function loadMaghribAlerts() {
     if (!$('maghribAlerts')) return;
 
     $('maghribAlerts').innerHTML = dayNames.map((d, i) => {
-      const a = alerts[i] || { type: 0, file: '', enabled: false, volume: 15, loop: 0, skipAdhan: false, skipIqama: false };
+      const a = alerts[i] || { type: 0, file: '', duration: 0, enabled: false, volume: 15, loop: 0, skipAdhan: false, skipIqama: false };
       const isRadio = (a.type === 1) || (a.file && (a.file.startsWith('http://') || a.file.startsWith('https://')));
+      if (!isRadio && a.file && a.duration > 0) maghribCachedDurations[a.file] = a.duration;
 
       const fileOptions = audioFiles.map(f => `<option value="${safeAttr(f.name)}" ${f.name === a.file ? 'selected' : ''}>${safeText(f.name)}</option>`).join('');
       const radioOptions = radios.map(r => `<option value="${safeAttr(r.url)}" ${r.url === a.file ? 'selected' : ''}>${safeText(r.name)}</option>`).join('');
@@ -3249,7 +3353,7 @@ function loadMaghribAlerts() {
 
             <div id="maghribFileRow_${i}" class="maghrib-form-group" style="${isRadio ? 'display:none;' : ''}">
               <label class="maghrib-form-label"><i class="fas fa-music" style="color:#e056fd;"></i> اختيار الملف الصوتي</label>
-              <select id="maghribFile_${i}" class="maghrib-form-control">
+              <select id="maghribFile_${i}" onchange="fetchMaghribFileDuration(${i})" class="maghrib-form-control">
                 ${fileOptions || '<option value="">لا توجد ملفات صوتية</option>'}
               </select>
             </div>
@@ -3261,6 +3365,9 @@ function loadMaghribAlerts() {
               </select>
             </div>
           </div>
+
+          <!-- شريط الحساب التلقائي الدقيق لمدة الملف وموعد البدء والإيقاف -->
+          <div id="maghribCalcInfo_${i}" style="margin:10px 0 12px 0; padding:10px 14px; border-radius:10px; background:rgba(0,242,254,0.08); border:1px solid rgba(0,242,254,0.22); font-size:12.5px; color:#e6f7ff;"></div>
 
           <!-- الصف الثاني: خيارات إلغاء الأذان والإقامة المستقلة لكل يوم -->
           <div class="maghrib-skip-box">
@@ -3290,9 +3397,9 @@ function loadMaghribAlerts() {
           <!-- الصف الثالث: المدة والصوت وأزرار التحكم -->
           <div class="maghrib-bottom-row">
             <div>
-              <label class="maghrib-form-label" style="margin-bottom:6px;"><i class="fas fa-stopwatch" style="color:#f39c12;"></i> مدة التشغيل (بالدقائق)</label>
-              <input type="number" id="maghribLoop_${i}" value="${a.loop || 0}" min="0" max="180" placeholder="0 = حتى الأذان" class="maghrib-form-control">
-              <small style="font-size:11px; color:rgba(255,255,255,0.5); display:block; margin-top:4px;">0 تعني الاستمرار حتى وقت أذان المغرب</small>
+              <label class="maghrib-form-label" style="margin-bottom:6px;"><i class="fas fa-stopwatch" style="color:#f39c12;"></i> مدة تشغيل يدوية (بالدقائق - 0 = حسب مدة الملف تلقائياً)</label>
+              <input type="number" id="maghribLoop_${i}" value="${Math.round((a.loop || 0) / 60)}" min="0" max="180" oninput="updateMaghribDayBadge(${i}, maghribCachedDurations[$('maghribFile_${i}')?.value || ''] || 0)" placeholder="0 = تلقائي حسب طول الملف" class="maghrib-form-control">
+              <small style="font-size:11px; color:rgba(255,255,255,0.5); display:block; margin-top:4px;">0 = حساب طول الملف الصوتي تلقائياً وتشغيله ليتوقف بدقة قبل المغرب</small>
             </div>
 
             <div>
@@ -3315,14 +3422,17 @@ function loadMaghribAlerts() {
         </div>
       `;
     }).join('');
+    onMaghribOffsetChanged();
   }).catch((err) => {
     toast(`فشل تحميل تنبيهات المغرب: ${err.message}`);
   });
 }
 
 function saveMaghribAlerts() {
+  const offsetSec = getMaghribOffsetTotalSec();
   const payload = {
-    offset: parseInt($('maghribOffset')?.value || '1', 10),
+    offsetSec: offsetSec,
+    offset: Math.floor(offsetSec / 60),
     alerts: dayNames.map((_, i) => {
       const isRadio = $(`maghribType_${i}`)?.value === '1';
       const file = isRadio ? ($(`maghribRadio_${i}`)?.value || '') : ($(`maghribFile_${i}`)?.value || '');
@@ -3332,7 +3442,7 @@ function saveMaghribAlerts() {
         file: file,
         enabled: $(`maghribEnabled_${i}`)?.checked || false,
         volume: parseInt($(`maghribVolume_${i}`)?.value || '15', 10),
-        loop: parseInt($(`maghribLoop_${i}`)?.value || '0', 10),
+        loop: (parseInt($(`maghribLoop_${i}`)?.value || '0', 10) || 0) * 60,
         skipAdhan: $(`maghribSkipAdhan_${i}`)?.checked || false,
         skipIqama: $(`maghribSkipIqama_${i}`)?.checked || false
       };
@@ -3340,7 +3450,10 @@ function saveMaghribAlerts() {
   };
 
   apiPost('/api/maghrib/alert/save', { json: JSON.stringify(payload) })
-    .then(() => toast('تم حفظ كافة تنبيهات وإذاعات المغرب بنجاح'))
+    .then(() => {
+      toast('تم حفظ تنبيهات المغرب وحساب أوقات التشغيل والإيقاف التلقائي بنجاح');
+      loadMaghribAlerts();
+    })
     .catch((err) => toast(`فشل الحفظ: ${err.message}`));
 }
 
