@@ -18,14 +18,34 @@ android {
     defaultConfig {
         applicationId = "com.vivosmart.vivo_smart_app"
         minSdk = flutter.minSdkVersion
-        targetSdk = flutter.targetSdkVersion
+        targetSdk = 34
         versionCode = flutter.versionCode
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        create("release") {
+            val ksFile = file("vivosmart-release.jks")
+            if (ksFile.exists()) {
+                storeFile = ksFile
+                storePassword = "vivosmart2026"
+                keyAlias = "vivosmart"
+                keyPassword = "vivosmart2026"
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("debug")
+            val ksFile = file("vivosmart-release.jks")
+            signingConfig = if (ksFile.exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 }

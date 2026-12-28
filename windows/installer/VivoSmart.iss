@@ -1,6 +1,6 @@
 ; Inno Setup script for VivoSmart Windows Installer (VivoSmart_Setup.exe)
 #define MyAppName "VivoSmart"
-#define MyAppVersion "1.0.18"
+#define MyAppVersion "1.0.19"
 #define MyAppPublisher "Vivo Smart - Eng. Seddik Abdelazim"
 #define MyAppExeName "VivoSmart.exe"
 
@@ -45,8 +45,12 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Type: files; Name: "{app}\vivo_smart_app.exe"
 
 [Files]
+#if FileExists(SourceDir + "\vivo_smart_app.exe")
 Source: "{#SourceDir}\vivo_smart_app.exe"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
 Source: "{#SourceDir}\*"; Excludes: "vivo_smart_app.exe"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+#else
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+#endif
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
