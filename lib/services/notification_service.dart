@@ -743,6 +743,7 @@ class NotificationService {
     final mH = int.tryParse(parts[0]) ?? 18;
     final mM = int.tryParse(parts[1]) ?? 0;
     final offsetMin = int.tryParse(maghribConfig['offset']?.toString() ?? '1') ?? 1;
+    final offsetSec = int.tryParse(maghribConfig['offsetSec']?.toString() ?? '') ?? (offsetMin * 60);
     final alerts = (maghribConfig['alerts'] is List) ? (maghribConfig['alerts'] as List) : const [];
 
     final scheduledIds = <int>[];
@@ -763,9 +764,11 @@ class NotificationService {
       if (!enabled || file.isEmpty) continue;
 
       final durSec = int.tryParse(dayCfg['duration']?.toString() ?? '0') ?? 0;
-      final leadMinutes = offsetMin + (durSec > 0 ? (durSec / 60).ceil() : 0);
+      final loopSec = int.tryParse(dayCfg['loop']?.toString() ?? '0') ?? 0;
+      final playSec = loopSec > 0 ? loopSec : durSec;
+      final totalLeadSec = offsetSec + playSec;
       final triggerDt = DateTime(targetDate.year, targetDate.month, targetDate.day, mH, mM)
-          .subtract(Duration(minutes: leadMinutes));
+          .subtract(Duration(seconds: totalLeadSec));
       if (!triggerDt.isAfter(now)) continue;
 
       final id = 300 + dayOffset;

@@ -456,6 +456,7 @@ class StatusPollingNotifier extends StateNotifier<DeviceStatusModel> {
           NotificationService.instance.scheduleMaghribAlerts(
             maghribConfig: {
               'offset': cachedMaghrib.offset,
+              'offsetSec': cachedMaghrib.offsetSec,
               'skipAdhan': cachedMaghrib.skipAdhan,
               'skipIqama': cachedMaghrib.skipIqama,
               'alerts': cachedMaghrib.alerts,
@@ -1366,12 +1367,18 @@ final eidStateProvider = StateNotifierProvider<EidStateNotifier, AsyncValue<EidS
 // --- Maghrib Alerts Provider ---
 class MaghribState {
   final int offset;
+  final int offsetSec;
+  final String todayMaghrib;
+  final String todayStopTime;
   final bool skipAdhan;
   final bool skipIqama;
   final List<dynamic> alerts;
 
   MaghribState({
-    this.offset = 1,
+    this.offset = 0,
+    this.offsetSec = 30,
+    this.todayMaghrib = '',
+    this.todayStopTime = '',
     this.skipAdhan = false,
     this.skipIqama = false,
     this.alerts = const [],
@@ -1379,12 +1386,18 @@ class MaghribState {
 
   MaghribState copyWith({
     int? offset,
+    int? offsetSec,
+    String? todayMaghrib,
+    String? todayStopTime,
     bool? skipAdhan,
     bool? skipIqama,
     List<dynamic>? alerts,
   }) {
     return MaghribState(
       offset: offset ?? this.offset,
+      offsetSec: offsetSec ?? this.offsetSec,
+      todayMaghrib: todayMaghrib ?? this.todayMaghrib,
+      todayStopTime: todayStopTime ?? this.todayStopTime,
       skipAdhan: skipAdhan ?? this.skipAdhan,
       skipIqama: skipIqama ?? this.skipIqama,
       alerts: alerts ?? this.alerts,
@@ -1405,7 +1418,10 @@ class MaghribAlertsNotifier extends StateNotifier<AsyncValue<MaghribState>> {
     try {
       final config = await _api.getMaghribConfig();
       final alerts = config['alerts'] is List ? (config['alerts'] as List) : [];
-      final currentOffset = (config['offset'] as num?)?.toInt() ?? await _api.getMaghribOffset();
+      final currentOffsetMin = (config['offset'] as num?)?.toInt() ?? await _api.getMaghribOffset();
+      final currentOffsetSec = (config['offsetSec'] as num?)?.toInt() ?? (currentOffsetMin * 60);
+      final todayMaghrib = (config['todayMaghrib'] ?? '').toString();
+      final todayStopTime = (config['todayStopTime'] ?? '').toString();
       final skipAdhan = config['skipAdhan'] == true || config['skipAdhan'] == 1 || config['skipAdhan'] == 'true';
       final skipIqama = config['skipIqama'] == true || config['skipIqama'] == 1 || config['skipIqama'] == 'true';
 
@@ -1424,6 +1440,9 @@ class MaghribAlertsNotifier extends StateNotifier<AsyncValue<MaghribState>> {
           }
           m['type'] = t;
           m['loop'] = (m['loop'] as num?)?.toInt() ?? 0;
+          m['duration'] = (m['duration'] as num?)?.toInt() ?? 0;
+          m['startTime'] = (m['startTime'] ?? '').toString();
+          m['stopTime'] = (m['stopTime'] ?? '').toString();
           m['skipAdhan'] = m['skipAdhan'] == true || m['skipAdhan'] == 1 || m['skipAdhan'] == 'true';
           m['skipIqama'] = m['skipIqama'] == true || m['skipIqama'] == 1 || m['skipIqama'] == 'true';
           return m;
@@ -1433,6 +1452,8 @@ class MaghribAlertsNotifier extends StateNotifier<AsyncValue<MaghribState>> {
             'type': 0,
             'file': '',
             'duration': 0,
+            'startTime': '',
+            'stopTime': '',
             'enabled': false,
             'volume': 15,
             'loop': 0,
@@ -1444,7 +1465,10 @@ class MaghribAlertsNotifier extends StateNotifier<AsyncValue<MaghribState>> {
 
       if (mounted) {
         state = AsyncValue.data(MaghribState(
-          offset: currentOffset,
+          offset: currentOffsetSec ~/ 60,
+          offsetSec: currentOffsetSec,
+          todayMaghrib: todayMaghrib,
+          todayStopTime: todayStopTime,
           skipAdhan: skipAdhan,
           skipIqama: skipIqama,
           alerts: parsedAlerts,
@@ -1452,7 +1476,8 @@ class MaghribAlertsNotifier extends StateNotifier<AsyncValue<MaghribState>> {
         final statusState = _ref.read(statusPollingProvider);
         NotificationService.instance.scheduleMaghribAlerts(
           maghribConfig: {
-            'offset': currentOffset,
+            'offset': currentOffsetSec ~/ 60,
+            'offsetSec': currentOffsetSec,
             'skipAdhan': skipAdhan,
             'skipIqama': skipIqama,
             'alerts': parsedAlerts,
@@ -1472,7 +1497,7 @@ class MaghribAlertsNotifier extends StateNotifier<AsyncValue<MaghribState>> {
     final success = await _api.saveMaghribOffset(val);
     if (success) {
       state.whenData((data) {
-        state = AsyncValue.data(data.copyWith(offset: val));
+        state = AsyncValue.data(data.copyWith(offset: val, offsetSec: val * 60));
       });
     }
     return success;
@@ -1486,14 +1511,15 @@ class MaghribAlertsNotifier extends StateNotifier<AsyncValue<MaghribState>> {
   }
 
   Future<bool> saveFullConfig({
-    required int offset,
+    required int offsetSec,
     required bool skipAdhan,
     required bool skipIqama,
     required List<dynamic> alertsList,
   }) async {
     state = const AsyncValue.loading();
     final payload = {
-      'offset': offset,
+      'offsetSec': offsetSec,
+      'offset': offsetSec ~/ 60,
       'skipAdhan': skipAdhan,
       'skipIqama': skipIqama,
       'alerts': alertsList,

@@ -8759,8 +8759,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         ),
       ),
       data: (maghribState) {
-        // Initialize local variables
-        _localMaghribOffset ??= maghribState.offset;
+        // Initialize local variables (_localMaghribOffset stores exact SECONDS before Maghrib!)
+        _localMaghribOffset ??= maghribState.offsetSec;
         _localMaghribSkipAdhan ??= maghribState.skipAdhan;
         _localMaghribSkipIqama ??= maghribState.skipIqama;
         _localMaghribAlerts ??= maghribState.alerts.map((a) => Map<String, dynamic>.from(a)).toList();
@@ -9130,60 +9130,105 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                     ),
                     const Divider(color: Colors.white12, height: 28),
 
-                    // Offset Stepper
-                    Row(
+                    // Stop-Before-Maghrib Precision Control (Minutes : Seconds + Quick Presets)
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Expanded(
-                          child: Text(
-                            'التوقيت قبل موعد أذان المغرب بـ:',
-                            style: GoogleFonts.cairo(color: const Color(0xFFADCCFF), fontSize: 13, fontWeight: FontWeight.w600),
-                          ),
+                        Text(
+                          'وقت إيقاف الملف تلقائياً قبل أذان المغرب:',
+                          style: GoogleFonts.cairo(color: const Color(0xFFADCCFF), fontSize: 13, fontWeight: FontWeight.w600),
                         ),
-                        const SizedBox(width: 8),
-                        Container(
-                          decoration: BoxDecoration(
-                            color: Colors.black26,
-                            borderRadius: BorderRadius.circular(16),
-                            border: Border.all(color: Colors.white12),
-                          ),
-                          child: Row(
-                            children: [
-                              IconButton(
-                                constraints: const BoxConstraints(),
-                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                                icon: const Icon(Icons.remove_circle_outline, color: Colors.white70, size: 22),
-                                onPressed: () {
-                                  if ((_localMaghribOffset ?? 1) > 0) {
-                                    setState(() {
-                                      _localMaghribOffset = (_localMaghribOffset ?? 1) - 1;
-                                    });
-                                  }
-                                },
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            Container(
+                              decoration: BoxDecoration(
+                                color: Colors.black26,
+                                borderRadius: BorderRadius.circular(16),
+                                border: Border.all(color: Colors.white12),
                               ),
-                              Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 8.0),
+                              child: Row(
+                                children: [
+                                  IconButton(
+                                    constraints: const BoxConstraints(),
+                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                    icon: const Icon(Icons.remove_circle_outline, color: Colors.white70, size: 22),
+                                    onPressed: () {
+                                      final cur = _localMaghribOffset ?? 30;
+                                      setState(() {
+                                        _localMaghribOffset = (cur >= 5) ? (cur - 5) : 0;
+                                      });
+                                    },
+                                  ),
+                                  Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 10.0),
+                                    child: Text(
+                                      '${((_localMaghribOffset ?? 30) ~/ 60).toString().padLeft(2, '0')}:${((_localMaghribOffset ?? 30) % 60).toString().padLeft(2, '0')}',
+                                      style: GoogleFonts.orbitron(color: const Color(0xFF00F2FE), fontWeight: FontWeight.bold, fontSize: 18),
+                                    ),
+                                  ),
+                                  IconButton(
+                                    constraints: const BoxConstraints(),
+                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                    icon: const Icon(Icons.add_circle_outline, color: Color(0xFF00F2FE), size: 22),
+                                    onPressed: () {
+                                      final cur = _localMaghribOffset ?? 30;
+                                      setState(() {
+                                        _localMaghribOffset = (cur + 5).clamp(0, 7200);
+                                      });
+                                    },
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                'دقيقة : ثانية قبل الأذان',
+                                style: GoogleFonts.cairo(color: Colors.white70, fontSize: 12),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            {'label': '15 ثانية', 'sec': 15},
+                            {'label': 'نصف دقيقة (30ث)', 'sec': 30},
+                            {'label': '1 دقيقة', 'sec': 60},
+                            {'label': '2 دقيقة', 'sec': 120},
+                          ].map((p) {
+                            final sec = p['sec'] as int;
+                            final isSel = (_localMaghribOffset ?? 30) == sec;
+                            return InkWell(
+                              onTap: () => setState(() => _localMaghribOffset = sec),
+                              borderRadius: BorderRadius.circular(10),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                decoration: BoxDecoration(
+                                  color: isSel ? const Color(0xFF00F2FE) : Colors.white.withOpacity(0.08),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
                                 child: Text(
-                                  '$_localMaghribOffset',
-                                  style: GoogleFonts.orbitron(color: const Color(0xFF00F2FE), fontWeight: FontWeight.bold, fontSize: 18),
+                                  p['label'] as String,
+                                  style: GoogleFonts.cairo(
+                                    color: isSel ? Colors.black : Colors.white70,
+                                    fontWeight: isSel ? FontWeight.bold : FontWeight.w500,
+                                    fontSize: 11,
+                                  ),
                                 ),
                               ),
-                              IconButton(
-                                constraints: const BoxConstraints(),
-                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                                icon: const Icon(Icons.add_circle_outline, color: Color(0xFF00F2FE), size: 22),
-                                onPressed: () {
-                                  setState(() {
-                                    _localMaghribOffset = (_localMaghribOffset ?? 1) + 1;
-                                  });
-                                },
-                              ),
-                            ],
-                          ),
+                            );
+                          }).toList(),
                         ),
-                        const SizedBox(width: 8),
+                        const SizedBox(height: 8),
                         Text(
-                          'دقيقة',
-                          style: GoogleFonts.cairo(color: Colors.white70, fontSize: 13),
+                          maghribState.todayMaghrib.isNotEmpty
+                              ? '🌇 المغرب اليوم: ${maghribState.todayMaghrib} — يبدأ الجهاز تشغيل الملف قبل المغرب بمقدار (مدة الملف + وقت الإيقاف) ويوقفه تلقائياً بدقة قبل الأذان.'
+                              : 'يحسب الجهاز مدة كل ملف تلقائياً ويبدأ تشغيله ليتوقف بدقة على الوقت المحدد قبل المغرب.',
+                          style: GoogleFonts.cairo(color: const Color(0xFF00F2FE), fontSize: 11),
                         ),
                       ],
                     ),
@@ -9717,8 +9762,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                                             ),
                                             child: Text(
                                               sourceType == 2
-                                                  ? '${loopDuration > 0 ? (loopDuration ~/ 60) : (_localMaghribOffset ?? 1)} دقيقة'
-                                                  : (loopDuration > 0 ? '$loopDuration ثانية' : 'كامل الملف'),
+                                                  ? '${loopDuration > 0 ? (loopDuration ~/ 60) : 15} دقيقة'
+                                                  : (loopDuration > 0
+                                                      ? '${loopDuration ~/ 60} دقيقة'
+                                                      : (((alert['duration'] as num?)?.toInt() ?? 0) > 0
+                                                          ? 'تلقائي (${((alert['duration'] as num).toInt() ~/ 60).toString().padLeft(2, '0')}:${((alert['duration'] as num).toInt() % 60).toString().padLeft(2, '0')})'
+                                                          : 'كامل الملف تلقائياً')),
                                               style: GoogleFonts.orbitron(color: const Color(0xFF00F2FE), fontSize: 11, fontWeight: FontWeight.bold),
                                             ),
                                           ),
@@ -9756,6 +9805,22 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                                 ),
                               ],
                             ),
+
+                            if ((alert['startTime']?.toString() ?? '').isNotEmpty) ...[
+                              const SizedBox(height: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF00F2FE).withOpacity(0.10),
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(color: const Color(0xFF00F2FE).withOpacity(0.25)),
+                                ),
+                                child: Text(
+                                  '▶️ البدء التلقائي: ${alert['startTime']}  |  ⏹️ الإيقاف التلقائي: ${alert['stopTime']}',
+                                  style: GoogleFonts.cairo(color: const Color(0xFF00F2FE), fontSize: 11, fontWeight: FontWeight.bold),
+                                ),
+                              ),
+                            ],
 
                             const SizedBox(height: 10),
 
@@ -9894,7 +9959,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                     child: ElevatedButton.icon(
                       onPressed: () async {
                         final success = await ref.read(maghribAlertsProvider.notifier).saveFullConfig(
-                              offset: _localMaghribOffset ?? 1,
+                              offsetSec: _localMaghribOffset ?? 30,
                               skipAdhan: _localMaghribSkipAdhan ?? false,
                               skipIqama: _localMaghribSkipIqama ?? false,
                               alertsList: _localMaghribAlerts!,
