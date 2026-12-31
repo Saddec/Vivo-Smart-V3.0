@@ -104,7 +104,7 @@ static const char CLOUD_ROOT_CAS_PEM[] =
 CloudMqttManager cloudMqttManager;
 
 static const unsigned long STATE_PUBLISH_INTERVAL_MS = 30000;
-static const unsigned long STATE_MIN_PUSH_GAP_MS = 2000;
+static const unsigned long STATE_MIN_PUSH_GAP_MS = 3000;
 static const size_t MAX_CMD_QUEUE_SIZE = 16;
 static const size_t MAX_CMD_PAYLOAD_BYTES = 16384;
 static const size_t MAX_HTTP_RESP_BYTES = 49152;
@@ -223,9 +223,9 @@ void CloudMqttManager::startClient() {
     cfg.keepalive = 45;
     cfg.reconnect_timeout_ms = 10000;
     cfg.network_timeout_ms = 10000;
-    cfg.buffer_size = 6144;
-    cfg.out_buffer_size = 6144;
-    cfg.task_stack = 8192;
+    cfg.buffer_size = 4096;
+    cfg.out_buffer_size = 4096;
+    cfg.task_stack = 6144;
     cfg.task_prio = 3;
 
     if (_useTls) {
@@ -350,7 +350,7 @@ void CloudMqttManager::loop() {
 
     if (_justConnected) {
         _justConnected = false;
-        esp_mqtt_client_publish(_client, _availTopic.c_str(), "online", 0, 1, 1);
+        esp_mqtt_client_enqueue(_client, _availTopic.c_str(), "online", 0, 1, 1, true);
         esp_mqtt_client_subscribe(_client, _cmdTopic.c_str(), 1);
         LOG_SYS("CLOUD", "Connected to Cloud MQTT broker: %s (topic: vivosmart/%s)", _host.c_str(), _deviceId.c_str());
         publishState();
@@ -452,50 +452,56 @@ String CloudMqttManager::buildStateJson() {
     prObj["source"] = pt.source;
     prObj["next"] = computeNextPrayerStr(pt);
 
-    // GPIO outputs (compact)
-    DynamicJsonDocument gpioDoc(1024);
-    if (deserializeJson(gpioDoc, getGpioOutputStatesJson()) == DeserializationError::Ok && gpioDoc.is<JsonArray>()) {
-        JsonArray outArr = doc.createNestedArray("gpio");
-        for (JsonObject g : gpioDoc.as<JsonArray>()) {
-            JsonObject o = outArr.createNestedObject();
-            o["pin"] = g["pin"];
-            o["state"] = g["state"];
-            o["mode"] = g["mode"];
-            o["label"] = g["label"];
-            o["scheduleActive"] = g["scheduleActive"];
-        }
-    }
-
-    // GPIO inputs (only configured pins to save payload)
-    DynamicJsonDocument inDoc(1024);
-    if (deserializeJson(inDoc, getGpioInputStatesJson()) == DeserializationError::Ok && inDoc.is<JsonArray>()) {
-        JsonArray inArr = doc.createNestedArray("inputs");
-        for (JsonObject inp : inDoc.as<JsonArray>()) {
-            if (inp["configured"] | false) {
-                JsonObject o = inArr.createNestedObject();
-                o["pin"] = inp["pin"];
-                o["name"] = inp["name"];
-                o["active"] = inp["active"];
-                o["lastTriggerAgoSec"] = inp["lastTriggerAgoSec"];
+    // GPIO outputs (compact, tightly scoped to minimize peak internal DRAM)
+    {
+        DynamicJsonDocument gpioDoc(1024);
+        if (deserializeJson(gpioDoc, getGpioOutputStatesJson()) == DeserializationError::Ok && gpioDoc.is<JsonArray>()) {
+            JsonArray outArr = doc.createNestedArray("gpio");
+            for (JsonObject g : gpioDoc.as<JsonArray>()) {
+                JsonObject o = outArr.createNestedObject();
+                o["pin"] = g["pin"];
+                o["state"] = g["state"];
+                o["mode"] = g["mode"];
+                o["label"] = g["label"];
+                o["scheduleActive"] = g["scheduleActive"];
             }
         }
     }
 
-    // Presence summary (compact)
-    DynamicJsonDocument presDoc(1536);
-    if (deserializeJson(presDoc, getPresenceStatusJson()) == DeserializationError::Ok && presDoc.is<JsonObject>()) {
-        JsonObject pObj = doc.createNestedObject("presence");
-        pObj["enabled"] = presDoc["enabled"] | false;
-        pObj["state"] = presDoc["state"] | "away";
-        pObj["mode"] = presDoc["mode"] | 2;
-        JsonArray devs = pObj.createNestedArray("devices");
-        if (presDoc["devices"].is<JsonArray>()) {
-            for (JsonObject d : presDoc["devices"].as<JsonArray>()) {
-                JsonObject o = devs.createNestedObject();
-                o["name"] = d["name"];
-                o["state"] = d["state"];
-                o["lastIp"] = d["lastIp"];
-                o["enabled"] = d["enabled"];
+    // GPIO inputs (only configured pins to save payload, tightly scoped)
+    {
+        DynamicJsonDocument inDoc(1024);
+        if (deserializeJson(inDoc, getGpioInputStatesJson()) == DeserializationError::Ok && inDoc.is<JsonArray>()) {
+            JsonArray inArr = doc.createNestedArray("inputs");
+            for (JsonObject inp : inDoc.as<JsonArray>()) {
+                if (inp["configured"] | false) {
+                    JsonObject o = inArr.createNestedObject();
+                    o["pin"] = inp["pin"];
+                    o["name"] = inp["name"];
+                    o["active"] = inp["active"];
+                    o["lastTriggerAgoSec"] = inp["lastTriggerAgoSec"];
+                }
+            }
+        }
+    }
+
+    // Presence summary (compact, tightly scoped)
+    {
+        DynamicJsonDocument presDoc(1536);
+        if (deserializeJson(presDoc, getPresenceStatusJson()) == DeserializationError::Ok && presDoc.is<JsonObject>()) {
+            JsonObject pObj = doc.createNestedObject("presence");
+            pObj["enabled"] = presDoc["enabled"] | false;
+            pObj["state"] = presDoc["state"] | "away";
+            pObj["mode"] = presDoc["mode"] | 2;
+            JsonArray devs = pObj.createNestedArray("devices");
+            if (presDoc["devices"].is<JsonArray>()) {
+                for (JsonObject d : presDoc["devices"].as<JsonArray>()) {
+                    JsonObject o = devs.createNestedObject();
+                    o["name"] = d["name"];
+                    o["state"] = d["state"];
+                    o["lastIp"] = d["lastIp"];
+                    o["enabled"] = d["enabled"];
+                }
             }
         }
     }
@@ -507,8 +513,10 @@ String CloudMqttManager::buildStateJson() {
 
 void CloudMqttManager::publishState() {
     if (!_client || !_connected) return;
+    if (ESP.getFreeHeap() < 20000) return;
     String json = buildStateJson();
-    esp_mqtt_client_publish(_client, _stateTopic.c_str(), json.c_str(), json.length(), 0, 1);
+    // Non-blocking enqueue so SystemTask NEVER stalls on Cloud TLS network writes
+    esp_mqtt_client_enqueue(_client, _stateTopic.c_str(), json.c_str(), json.length(), 0, 1, true);
     _lastStatePubMs = millis();
     _lastAudioState = (int)audioManager.getState();
     _lastAudioVol = audioManager.getVolume();
@@ -524,7 +532,7 @@ void CloudMqttManager::publishResponse(const String& reqId, const String& action
         out += "," + extraJson;
     }
     out += "}";
-    esp_mqtt_client_publish(_client, _respTopic.c_str(), out.c_str(), out.length(), 1, 0);
+    esp_mqtt_client_enqueue(_client, _respTopic.c_str(), out.c_str(), out.length(), 1, 0, true);
 }
 
 String CloudMqttManager::buildLogsJson(int limit, const String& levelFilter) {
@@ -683,7 +691,7 @@ void CloudMqttManager::handleHttpProxy(
         String queryStr = (qPos >= 0) ? path.substring(qPos + 1) : "";
 
         if (basePath == "/api/status") {
-            DynamicJsonDocument sdoc(1024);
+            DynamicJsonDocument sdoc(1536);
             bool isPlaying = (audioManager.getState() != AUDIO_IDLE);
             sdoc["authenticated"] = true;
             sdoc["playing"] = isPlaying;
@@ -706,6 +714,14 @@ void CloudMqttManager::handleHttpProxy(
             sdoc["resetReason"] = getBootResetReasonStr();
             sdoc["freeHeap"] = (uint32_t)ESP.getFreeHeap();
             sdoc["minFreeHeap"] = (uint32_t)ESP.getMinFreeHeap();
+            sdoc["maxAllocHeap"] = (uint32_t)ESP.getMaxAllocHeap();
+            sdoc["psramSize"] = (uint32_t)ESP.getPsramSize();
+            sdoc["freePsram"] = (uint32_t)ESP.getFreePsram();
+            BootDiagStats bs = getBootDiagStats();
+            sdoc["bootCount"] = bs.totalBoots;
+            sdoc["wdtResets"] = bs.wdtResets;
+            sdoc["panicResets"] = bs.panicResets;
+            sdoc["brownoutResets"] = bs.brownoutResets;
             sdoc["uptime"] = (uint32_t)(millis() / 1000UL);
             serializeJson(sdoc, respBody);
             httpCode = 200;

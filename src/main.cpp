@@ -32,11 +32,11 @@ void setup() {
     fileBufferMutex = xSemaphoreCreateMutex();
 
     xTaskCreatePinnedToCore(
-        systemTask, "SystemTask", 20480, NULL, 2, NULL, 0
+        systemTask, "SystemTask", 12288, NULL, 2, NULL, 0
     );
 
     xTaskCreatePinnedToCore(
-        audioTask, "AudioTask", 32768, NULL, 8, NULL, 1
+        audioTask, "AudioTask", 14336, NULL, 8, NULL, 1
     );
 }
 

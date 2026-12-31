@@ -105,7 +105,7 @@ void EventLogger::begin() {
     xTaskCreatePinnedToCore(
         loggerTask,
         "LoggerTask",
-        6144,
+        4608,
         NULL,
         2, // Low priority to not interfere with critical processes
         &loggerTaskHandle,

@@ -924,9 +924,9 @@ String scanNetworkDevicesJson(bool stopWhenAllTrackedFound) {
                 collectArpIntoList();
                 if (allTrackedFound()) break;
 
-                // Keep gateway ARP entry warm every 6 batches so router/Cloud MQTT traffic never stalls
+                // Keep gateway ARP entry warm every 2 batches so router/Cloud MQTT traffic never stalls
                 batchNum++;
-                if ((batchNum % 6 == 0) && gwIp != IPAddress(0,0,0,0) && gwIp != myIp) {
+                if ((batchNum % 2 == 0) && gwIp != IPAddress(0,0,0,0) && gwIp != myIp) {
                     safeArpSendRequest(gwIp);
                 }
             }
@@ -989,6 +989,11 @@ String scanNetworkDevicesJson(bool stopWhenAllTrackedFound) {
     }
     unlockPresence();
 
+    // Background Presence sweep does not use JSON output — skip 4KB DynamicJsonDocument allocation!
+    if (stopWhenAllTrackedFound) {
+        return "[]";
+    }
+
     DynamicJsonDocument doc(4096);
     JsonArray arr = doc.to<JsonArray>();
     for (const auto& dev : list) {
@@ -1032,11 +1037,12 @@ static void networkScanTask(void *pvParam) {
 
 void triggerNetworkScanAsync(bool forPresenceOnly) {
     if (netScanRunning) return;
-    if (ESP.getFreeHeap() < 24000) return; // Heap safety guard on no-PSRAM ESP32-S3
+    // Strict heap + fragmentation guard so NetScan never starves LwIP/AsyncTCP/MQTT on no-PSRAM ESP32-S3
+    if (ESP.getFreeHeap() < 42000 || ESP.getMaxAllocHeap() < 20000) return;
     if (netScanMutex == NULL) netScanMutex = xSemaphoreCreateMutex();
     netScanPresenceOnly = forPresenceOnly;
     netScanRunning = true;
-    BaseType_t ok = xTaskCreatePinnedToCore(networkScanTask, "NetScan", 8192, NULL, 1, NULL, 0);
+    BaseType_t ok = xTaskCreatePinnedToCore(networkScanTask, "NetScan", 6144, NULL, 1, NULL, 0);
     if (ok != pdPASS) {
         netScanRunning = false;
     }
@@ -1280,6 +1286,12 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
             if (cfg.devices[d].enabled && !matchedFlags[d] && strlen(resolvedIps[d]) > 0) {
                 IPAddress tip;
                 if (tip.fromString(resolvedIps[d]) && tip != IPAddress(0,0,0,0) && tip != myIp) {
+                    // If saved lastIp belongs to a different /24 subnet (e.g. Wi-Fi switched from 192.168.1.x to 192.168.0.x),
+                    // clear stale IP immediately instead of probing an unreachable foreign subnet!
+                    if (tip[0] != myIp[0] || tip[1] != myIp[1] || tip[2] != myIp[2]) {
+                        resolvedIps[d][0] = '\0';
+                        continue;
+                    }
                     anyToProbe = true;
                     feedSystemWatchdog();
                     safeArpSendRequest(tip);
@@ -1343,9 +1355,9 @@ static void checkWifiPresenceMulti(PresenceConfig& cfg, bool* matchedFlags, int8
         }
     }
 
-    // Trigger background NetScan whenever audio is idle (every 45s when any device is away/unmapped)
+    // Trigger background NetScan whenever audio is idle (every 2 min when any device is away/unmapped)
     if (needSweep && audioManager.getState() == AUDIO_IDLE &&
-        myIp != IPAddress(0,0,0,0) && (lastSubnetSweepTime == 0 || (now - lastSubnetSweepTime >= 45000UL))) {
+        myIp != IPAddress(0,0,0,0) && (lastSubnetSweepTime == 0 || (now - lastSubnetSweepTime >= 120000UL))) {
         lastSubnetSweepTime = now;
         triggerNetworkScanAsync(true);
     }

@@ -179,6 +179,50 @@ void feedSystemWatchdog() {
     }
 }
 
+static BootDiagStats s_bootDiag = {0, 0, 0, 0, 0, 0};
+static bool s_bootDiagRecorded = false;
+static bool s_bootDiagLoggedToSd = false;
+
+static void recordBootDiagInNVS() {
+    if (s_bootDiagRecorded) return;
+    s_bootDiagRecorded = true;
+    esp_reset_reason_t r = esp_reset_reason();
+    Preferences prefs;
+    if (prefs.begin("boot_diag", false)) {
+        s_bootDiag.totalBoots     = prefs.getULong("total", 0) + 1;
+        s_bootDiag.wdtResets      = prefs.getULong("wdt", 0);
+        s_bootDiag.panicResets    = prefs.getULong("panic", 0);
+        s_bootDiag.brownoutResets = prefs.getULong("brownout", 0);
+        s_bootDiag.poweronResets  = prefs.getULong("pwr", 0);
+        s_bootDiag.swResets       = prefs.getULong("sw", 0);
+
+        if (r == ESP_RST_TASK_WDT || r == ESP_RST_INT_WDT || r == ESP_RST_WDT) {
+            s_bootDiag.wdtResets++;
+        } else if (r == ESP_RST_PANIC) {
+            s_bootDiag.panicResets++;
+        } else if (r == ESP_RST_BROWNOUT) {
+            s_bootDiag.brownoutResets++;
+        } else if (r == ESP_RST_POWERON || r == ESP_RST_EXT) {
+            s_bootDiag.poweronResets++;
+        } else if (r == ESP_RST_SW) {
+            s_bootDiag.swResets++;
+        }
+
+        prefs.putULong("total", s_bootDiag.totalBoots);
+        prefs.putULong("wdt", s_bootDiag.wdtResets);
+        prefs.putULong("panic", s_bootDiag.panicResets);
+        prefs.putULong("brownout", s_bootDiag.brownoutResets);
+        prefs.putULong("pwr", s_bootDiag.poweronResets);
+        prefs.putULong("sw", s_bootDiag.swResets);
+        prefs.putInt("lastR", (int)r);
+        prefs.end();
+    }
+}
+
+BootDiagStats getBootDiagStats() {
+    return s_bootDiag;
+}
+
 const char* getBootResetReasonStr() {
     switch (esp_reset_reason()) {
         case ESP_RST_POWERON:   return "POWERON";
@@ -338,31 +382,35 @@ void maintainWiFi() {
             syncTimeFromNTP();
         }
 
-        // Gateway keepalive + Zombie-WiFi self-healing watchdog (every 60s when audio is idle)
+        // Gateway keepalive + Zombie-WiFi self-healing watchdog (every 90s when audio is idle)
         static unsigned long lastGwKeepaliveMs = 0;
         static uint8_t gwFailStreak = 0;
-        if (nowMs - wifiConnectedAt >= 30000 && (lastGwKeepaliveMs == 0 || nowMs - lastGwKeepaliveMs >= 60000)) {
+        if (nowMs - wifiConnectedAt >= 30000 && (lastGwKeepaliveMs == 0 || nowMs - lastGwKeepaliveMs >= 90000)) {
             if (audioManager.getState() == AUDIO_IDLE && !setupApActive) {
                 lastGwKeepaliveMs = nowMs;
-                // If any web/app client communicated recently or NetScan is churning ARP, skip false gateway warning
-                if ((g_lastWebActivityMs > 0 && (nowMs - g_lastWebActivityMs) < 60000UL) || isNetworkScanRunning()) {
+                // If Cloud MQTT is connected, or web/app communicated recently, or NetScan is active, gateway is healthy!
+                if (cloudMqttManager.isConnected() ||
+                    (g_lastWebActivityMs > 0 && (nowMs - g_lastWebActivityMs) < 90000UL) ||
+                    isNetworkScanRunning()) {
                     gwFailStreak = 0;
                 } else {
                     IPAddress gw = WiFi.gatewayIP();
                     if (gw != IPAddress(0,0,0,0)) {
-                        // Send a tiny UDP packet via lwIP socket layer to keep router association & ARP fresh
-                        WiFiUDP kaUdp;
-                        if (kaUdp.begin(0)) {
-                            kaUdp.beginPacket(gw, 9);
-                            kaUdp.write(0);
-                            kaUdp.endPacket();
-                            kaUdp.stop();
-                        }
-                        vTaskDelay(pdMS_TO_TICKS(200));
-
-                        bool gwReachable = false;
                         ip4_addr_t gw4;
                         gw4.addr = (uint32_t)gw;
+                        // Send direct lwIP ARP request (far more reliable than UDP port 9 discard!)
+#ifdef LOCK_TCPIP_CORE
+                        LOCK_TCPIP_CORE();
+#endif
+                        if (netif_default != nullptr) {
+                            etharp_request(netif_default, &gw4);
+                        }
+#ifdef LOCK_TCPIP_CORE
+                        UNLOCK_TCPIP_CORE();
+#endif
+                        vTaskDelay(pdMS_TO_TICKS(350));
+
+                        bool gwReachable = false;
 #ifdef LOCK_TCPIP_CORE
                         LOCK_TCPIP_CORE();
 #endif
@@ -932,38 +980,43 @@ void checkPrayerTimes() {
     }
     else {
         // If we already have valid timings for today and audio (e.g. Adhan) is playing,
-        // defer the hourly refresh until audio finishes so we don't hit SD/HTTP mid-playback.
-        bool needPrayerRefresh = !todayPrayer.valid || ((now - lastPrayerCalc > 3600) && audioManager.getState() == AUDIO_IDLE);
+        // defer refresh until audio finishes so we don't hit SD/HTTP mid-playback.
+        // Refresh every 6h (21600s) instead of 1h to avoid unnecessary TLS churn on no-PSRAM ESP32-S3.
+        bool needPrayerRefresh = !todayPrayer.valid || ((now - lastPrayerCalc > 21600) && audioManager.getState() == AUDIO_IDLE);
         if (needPrayerRefresh) {
             unlockPrayerData();
-            String country, city;
-            Preferences prefs;
-            prefs.begin("prayer_cfg", true);
-            country = prefs.getString("country", "Egypt");
-            city = prefs.getString("city", "Cairo");
-            prefs.end();
 
-            PrayerTimesResult online;
-            bool allowOnlineFetch = millis() > onlinePrayerStartupDelayMs && EthernetManager::isAnyNetworkConnected() && audioManager.getState() == AUDIO_IDLE;
-            if (allowOnlineFetch && PrayerTimesEngine::fetchOnline(country, city, now, currentPrayerConfig, online)) {
-                PrayerTimesEngine::applyDailyOffsets(online, now);
-                online.source = "انترنت";
+            // Prefer official SD Aladhan Calendar directly when present — avoids opening a 45 KB
+            // secondary HTTPS TLS handshake on top of Cloud MQTT TLS!
+            DailyData csv;
+            bool hasSdCal = (CSVManager::isCalendarFallback() && CSVManager::getCalendarData(csv));
+            if (hasSdCal) {
                 lockPrayerData();
-                todayPrayer = online;
-                todayHijri = "";
-                Serial.println("[Prayer] System task using online timings");
-                LOG_PR("PRAYER", "Using online timings fetched from API for %s, %s", city.c_str(), country.c_str());
+                applyDailyData(csv);
+                Serial.println("[Prayer] System task using SD calendar data (zero-TLS fast path)");
+                LOG_PR("PRAYER", "Using SD calendar timing data");
             } else {
-                DailyData csv;
-                if (CSVManager::isCalendarFallback() && CSVManager::getCalendarData(csv)) {
+                String country, city;
+                Preferences prefs;
+                prefs.begin("prayer_cfg", true);
+                country = prefs.getString("country", "Egypt");
+                city = prefs.getString("city", "Cairo");
+                prefs.end();
+
+                PrayerTimesResult online;
+                bool allowOnlineFetch = millis() > onlinePrayerStartupDelayMs &&
+                                        EthernetManager::isAnyNetworkConnected() &&
+                                        audioManager.getState() == AUDIO_IDLE &&
+                                        ESP.getFreeHeap() >= 68000 &&
+                                        ESP.getMaxAllocHeap() >= 48000;
+                if (allowOnlineFetch && PrayerTimesEngine::fetchOnline(country, city, now, currentPrayerConfig, online)) {
+                    PrayerTimesEngine::applyDailyOffsets(online, now);
+                    online.source = "انترنت";
                     lockPrayerData();
-                    applyDailyData(csv);
-                    Serial.println("[Prayer] System task using SD calendar fallback");
-                    if (allowOnlineFetch) {
-                        LOG_PR("PRAYER", "Online timing failed. Using SD calendar fallback data");
-                    } else {
-                        LOG_PR("PRAYER", "Using SD calendar fallback data (online fetch deferred)");
-                    }
+                    todayPrayer = online;
+                    todayHijri = "";
+                    Serial.println("[Prayer] System task using online timings");
+                    LOG_PR("PRAYER", "Using online timings fetched from API for %s, %s", city.c_str(), country.c_str());
                 } else {
                     PrayerTimesResult localCalc = PrayerTimesEngine::calculate(now, currentPrayerConfig);
                     PrayerTimesEngine::applyDailyOffsets(localCalc, now);
@@ -973,9 +1026,9 @@ void checkPrayerTimes() {
                     todayHijri = "";
                     Serial.println("[Prayer] System task using local calculated timings");
                     if (allowOnlineFetch) {
-                        LOG_PR("PRAYER", "Online and SD timing failed. Using locally calculated timings");
+                        LOG_PR("PRAYER", "Online timing failed. Using locally calculated timings");
                     } else {
-                        LOG_PR("PRAYER", "Startup grace period active. Using locally calculated timings");
+                        LOG_PR("PRAYER", "Using locally calculated timings (fast/low-RAM safe mode)");
                     }
                 }
             }
@@ -1195,6 +1248,7 @@ void playStartupAlert() {
 }
 
 void systemTask(void *pvParameters) {
+    recordBootDiagInNVS();
     EventLogger::getInstance().begin();
     LOG_SYS("SYSTEM", "System task starting...");
 
@@ -1235,12 +1289,29 @@ void systemTask(void *pvParameters) {
 
     systemReadyAtMs = millis();
     esp_task_wdt_add(NULL);
-    LOG_SYS("SYSTEM", "Task Watchdog enabled (30s) on SystemTask. FreeHeap=%lu", (unsigned long)ESP.getFreeHeap());
+    LOG_SYS("SYSTEM", "Task Watchdog enabled (30s) on SystemTask+AudioTask. FreeHeap=%lu MaxAlloc=%lu PSRAM=%luKB",
+            (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap(), (unsigned long)(ESP.getPsramSize() / 1024));
 
     static unsigned long lowHeapSinceMs = 0;
 
     for (;;) {
         feedSystemWatchdog();
+        // Ensure persistent Boot Reset Reason + crash counters are always written to SD log once SD is ready!
+        if (!s_bootDiagLoggedToSd && isSDReady()) {
+            s_bootDiagLoggedToSd = true;
+            esp_reset_reason_t rr = esp_reset_reason();
+            LogLevel bLvl = (rr == ESP_RST_BROWNOUT || rr == ESP_RST_PANIC ||
+                             rr == ESP_RST_TASK_WDT || rr == ESP_RST_INT_WDT ||
+                             rr == ESP_RST_WDT) ? LOG_LEVEL_CRITICAL : LOG_LEVEL_SYSTEM;
+            EventLogger::getInstance().log(bLvl, "BOOT",
+                "Boot #%lu reason=%s (%d) | WDT=%lu PANIC=%lu BROWNOUT=%lu PWR=%lu SW=%lu | Free=%lu MaxAlloc=%lu PSRAM=%luKB",
+                (unsigned long)s_bootDiag.totalBoots, getBootResetReasonStr(), (int)rr,
+                (unsigned long)s_bootDiag.wdtResets, (unsigned long)s_bootDiag.panicResets,
+                (unsigned long)s_bootDiag.brownoutResets, (unsigned long)s_bootDiag.poweronResets,
+                (unsigned long)s_bootDiag.swResets,
+                (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap(),
+                (unsigned long)(ESP.getPsramSize() / 1024));
+        }
         updateLEDTask();
         maintainWiFi();
         if (pendingNtpSyncFromEvent) {
@@ -1278,14 +1349,17 @@ void systemTask(void *pvParameters) {
             startupAlertQueued = true;
             playStartupAlert();
         }
-        // Self-healing low-heap guard: recover cleanly if free internal heap stays critically low (<12KB) for 30s
-        if (audioManager.getState() == AUDIO_IDLE && ESP.getFreeHeap() < 12000) {
+        // Self-healing low-heap & heap-fragmentation guard:
+        // Recover cleanly if free internal heap < 18KB OR largest contiguous block < 10KB for 30s while audio is idle
+        uint32_t curFreeHeap = ESP.getFreeHeap();
+        uint32_t curMaxAlloc = ESP.getMaxAllocHeap();
+        if (audioManager.getState() == AUDIO_IDLE && (curFreeHeap < 18000 || curMaxAlloc < 10000)) {
             if (lowHeapSinceMs == 0) {
                 lowHeapSinceMs = millis();
             } else if (millis() - lowHeapSinceMs >= 30000UL) {
-                LOG_C("SYSTEM", "Critical low heap (%lu B) for 30s — rebooting cleanly to prevent freeze",
-                      (unsigned long)ESP.getFreeHeap());
-                vTaskDelay(pdMS_TO_TICKS(300));
+                LOG_C("SYSTEM", "Critical low/fragmented heap (free=%lu B, maxAlloc=%lu B) for 30s — rebooting cleanly",
+                      (unsigned long)curFreeHeap, (unsigned long)curMaxAlloc);
+                vTaskDelay(pdMS_TO_TICKS(400));
                 ESP.restart();
             }
         } else {

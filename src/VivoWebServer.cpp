@@ -346,12 +346,16 @@ static void sendJson(AsyncWebServerRequest *request, JsonDocument &doc) {
     g_lastWebActivityMs = millis();
     String json;
     serializeJson(doc, json);
-    request->send(200, "application/json", json);
+    AsyncWebServerResponse *response = request->beginResponse(200, "application/json", json);
+    response->addHeader("Connection", "close");
+    request->send(response);
 }
 
 static void sendOk(AsyncWebServerRequest *request) {
     g_lastWebActivityMs = millis();
-    request->send(200, "application/json", "{\"ok\":true}");
+    AsyncWebServerResponse *response = request->beginResponse(200, "application/json", "{\"ok\":true}");
+    response->addHeader("Connection", "close");
+    request->send(response);
 }
 
 static void sendError(AsyncWebServerRequest *request, const char *msg) {
@@ -1175,7 +1179,7 @@ void startWebServer() {
         String activeVal = postValue(request, "active", "");
         bool authenticated = validateSessionToken(token, activeVal == "1");
 
-        DynamicJsonDocument doc(1024);
+        DynamicJsonDocument doc(1536);
         doc["authenticated"] = authenticated;
         bool isPlaying = (audioManager.getState() != AUDIO_IDLE);
         doc["playing"] = isPlaying;
@@ -1200,6 +1204,14 @@ void startWebServer() {
         doc["resetReason"] = getBootResetReasonStr();
         doc["freeHeap"] = (uint32_t)ESP.getFreeHeap();
         doc["minFreeHeap"] = (uint32_t)ESP.getMinFreeHeap();
+        doc["maxAllocHeap"] = (uint32_t)ESP.getMaxAllocHeap();
+        doc["psramSize"] = (uint32_t)ESP.getPsramSize();
+        doc["freePsram"] = (uint32_t)ESP.getFreePsram();
+        BootDiagStats bs = getBootDiagStats();
+        doc["bootCount"] = bs.totalBoots;
+        doc["wdtResets"] = bs.wdtResets;
+        doc["panicResets"] = bs.panicResets;
+        doc["brownoutResets"] = bs.brownoutResets;
         doc["uptime"] = (uint32_t)(millis() / 1000UL);
         
         sendJson(request, doc);

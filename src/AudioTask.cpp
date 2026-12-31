@@ -1,6 +1,8 @@
 #include "AudioTask.h"
+#include "SystemTask.h"
 #include "SDManager.h"
 #include <SD.h>
+#include <esp_task_wdt.h>
 #include "Audio.h"
 #include "EventLogger.h"
 
@@ -64,7 +66,8 @@ void AudioManager::begin() {
         Serial.println("[Audio] SD Card OK.");
     }
     _audio = new Audio();
-    _audio->setBufsize(16384, 300000);
+    // 8 KB internal RAM buffer (or 300 KB PSRAM when present): saves 8 KB precious DRAM on no-PSRAM ESP32-S3
+    _audio->setBufsize(8192, 300000);
     _audio->setConnectionTimeout(4000, 5000);
     _audio->setPinout(I2S_BCLK, I2S_LRCK, I2S_DOUT);
     _audio->setVolume(10); // Map initial volume 15 to library scale: (15 * 21) / 30 = 10
@@ -301,7 +304,14 @@ void AudioManager::setVolume(uint8_t vol) {
         if (requestedVol != vol) {
             LOG_W("AUDIO", "Requested volume %d limited to %d for power stability", requestedVol, vol);
         }
-        LOG_AUD("AUDIO", "Volume set to %d", vol);
+        static unsigned long lastVolLogMs = 0;
+        static uint8_t lastLoggedVol = 255;
+        unsigned long nowMs = millis();
+        if (vol != lastLoggedVol && (nowMs - lastVolLogMs >= 1500UL || lastVolLogMs == 0)) {
+            lastVolLogMs = nowMs;
+            lastLoggedVol = vol;
+            LOG_AUD("AUDIO", "Volume set to %d", vol);
+        }
     }
     xSemaphoreGiveRecursive(_audioMutex);
 }
@@ -575,9 +585,10 @@ void AudioManager::audioOnStop(void *userData) {
 void AudioManager::loop() {
     if (!_audio) return;
     bool currentIsUrl = _currentFile.startsWith("http://") || _currentFile.startsWith("https://");
-    if (!currentIsUrl) lockSD();
+    bool needSdLock = (!currentIsUrl && (_state == AUDIO_PLAYING || _state == AUDIO_PAUSED));
+    if (needSdLock) lockSD();
     _audio->loop();
-    if (!currentIsUrl) unlockSD();
+    if (needSdLock) unlockSD();
 
     if (xSemaphoreTakeRecursive(_audioMutex, 0) == pdTRUE) {
         _cachedIsRunning = _audio->isRunning();
@@ -759,8 +770,10 @@ void AudioManager::clearSuspendedState() {
 
 void audioTask(void *pvParameters) {
     audioManager.begin();
+    esp_task_wdt_add(NULL);
     AudioMessage msg;
     for (;;) {
+        feedSystemWatchdog();
         if (xQueueReceive(audioQueue, &msg, 0) == pdTRUE) {
             switch (msg.cmd) {
                 case CMD_PLAY_FILE: {
@@ -815,7 +828,8 @@ void audioTask(void *pvParameters) {
             }
         }
         audioManager.loop();
-        vTaskDelay(1 / portTICK_PERIOD_MS);
+        feedSystemWatchdog();
+        vTaskDelay(pdMS_TO_TICKS(audioManager.getState() == AUDIO_IDLE ? 20 : 1));
     }
 }
 

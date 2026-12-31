@@ -21,6 +21,15 @@ String getCurrentDateStr();
 void forcePrayerRecalc();
 void feedSystemWatchdog();
 const char* getBootResetReasonStr();
+struct BootDiagStats {
+    uint32_t totalBoots;
+    uint32_t wdtResets;
+    uint32_t panicResets;
+    uint32_t brownoutResets;
+    uint32_t poweronResets;
+    uint32_t swResets;
+};
+BootDiagStats getBootDiagStats();
 
 extern PrayerTimesResult todayPrayer;
 extern PrayerConfig currentPrayerConfig;

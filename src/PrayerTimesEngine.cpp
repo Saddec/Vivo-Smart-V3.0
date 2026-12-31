@@ -276,6 +276,14 @@ bool PrayerTimesEngine::fetchOnline(const String& country, const String& city, t
     }
     if (WiFi.status() != WL_CONNECTED) return false;
 
+    // Hard memory/fragmentation guard: a secondary TLS handshake requires ~45 KB contiguous DRAM.
+    // Never crush freeHeap/maxAllocHeap while Cloud MQTT TLS is active on a no-PSRAM ESP32-S3!
+    if (ESP.getFreeHeap() < 68000 || ESP.getMaxAllocHeap() < 48000) {
+        Serial.printf("[Prayer] Skipping online HTTPS fetch to protect RAM (free=%lu, maxAlloc=%lu)\n",
+                      (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap());
+        return false;
+    }
+
     if (s_onlineCacheMutex == NULL) s_onlineCacheMutex = xSemaphoreCreateMutex();
 
     struct tm tinfo;
