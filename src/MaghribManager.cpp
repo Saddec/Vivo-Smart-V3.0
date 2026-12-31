@@ -5,6 +5,7 @@
 #include "AudioTask.h"
 #include "EventLogger.h"
 #include <SD.h>
+#include <LittleFS.h>
 #include "SDManager.h"
 #include <ArduinoJson.h>
 #include <time.h>
@@ -763,7 +764,6 @@ void MaghribManager::checkAndTrigger() {
 void MaghribManager::loadFromNVS() {
     Preferences prefs;
     prefs.begin("maghrib", true);
-    String json = prefs.getString("alerts", "[]");
     if (prefs.isKey("offsetSec")) {
         _offsetSec = prefs.getInt("offsetSec", 30);
     } else if (prefs.isKey("offset")) {
@@ -775,29 +775,70 @@ void MaghribManager::loadFromNVS() {
     if (_offsetSec > 7200) _offsetSec = 7200;
     _skipAdhan = prefs.getBool("skipAdhan", false);
     _skipIqama = prefs.getBool("skipIqama", false);
-    prefs.end();
 
-    DynamicJsonDocument doc(4096);
-    DeserializationError err = deserializeJson(doc, json);
-    if (!err && doc.is<JsonArray>()) {
-        JsonArray arr = doc.as<JsonArray>();
-        int i = 0;
-        for (JsonObject obj : arr) {
-            if (i >= 7) break;
-            alerts[i].type = obj["type"] | 0;
-            alerts[i].fileName = obj["file"].as<String>();
-            if (alerts[i].fileName.startsWith("http://") || alerts[i].fileName.startsWith("https://")) {
-                alerts[i].type = 1;
+    auto applyMaghribDay = [&](int idx, JsonObject obj) {
+        if (idx < 0 || idx >= 7) return;
+        alerts[idx].type = obj["type"] | 0;
+        alerts[idx].fileName = obj["file"] | "";
+        if (alerts[idx].fileName.startsWith("http://") || alerts[idx].fileName.startsWith("https://")) {
+            alerts[idx].type = 1;
+        }
+        alerts[idx].durationSec = obj["duration"] | 0;
+        alerts[idx].enabled = obj["enabled"] | false;
+        alerts[idx].volume = obj["volume"] | 15;
+        alerts[idx].loopDuration = obj["loop"] | 0;
+        alerts[idx].skipAdhan = obj["skipAdhan"] | false;
+        alerts[idx].skipIqama = obj["skipIqama"] | false;
+    };
+
+    bool loaded = false;
+    LittleFS.begin(true);
+    if (LittleFS.exists("/maghrib_alerts.json")) {
+        File f = LittleFS.open("/maghrib_alerts.json", FILE_READ);
+        if (f) {
+            String fsJson = f.readString();
+            f.close();
+            DynamicJsonDocument doc(4096);
+            if (!deserializeJson(doc, fsJson) && doc.is<JsonArray>()) {
+                int i = 0;
+                for (JsonObject obj : doc.as<JsonArray>()) {
+                    if (i >= 7) break;
+                    applyMaghribDay(i++, obj);
+                }
+                loaded = true;
             }
-            alerts[i].durationSec = obj["duration"] | 0;
-            alerts[i].enabled = obj["enabled"] | false;
-            alerts[i].volume = obj["volume"] | 15;
-            alerts[i].loopDuration = obj["loop"] | 0;
-            alerts[i].skipAdhan = obj["skipAdhan"] | false;
-            alerts[i].skipIqama = obj["skipIqama"] | false;
-            i++;
         }
     }
+
+    if (!loaded) {
+        bool hasPerDay = prefs.isKey("d0");
+        if (hasPerDay) {
+            for (int i = 0; i < 7; i++) {
+                char key[6];
+                snprintf(key, sizeof(key), "d%d", i);
+                String dayJson = prefs.getString(key, "");
+                if (dayJson.length() > 2) {
+                    DynamicJsonDocument ddoc(768);
+                    if (!deserializeJson(ddoc, dayJson) && ddoc.is<JsonObject>()) {
+                        applyMaghribDay(i, ddoc.as<JsonObject>());
+                    }
+                }
+            }
+            loaded = true;
+        } else {
+            String json = prefs.getString("alerts", "[]");
+            DynamicJsonDocument doc(4096);
+            if (!deserializeJson(doc, json) && doc.is<JsonArray>()) {
+                int i = 0;
+                for (JsonObject obj : doc.as<JsonArray>()) {
+                    if (i >= 7) break;
+                    applyMaghribDay(i++, obj);
+                }
+            }
+        }
+    }
+    prefs.end();
+
     for (int j = 0; j < 7; j++) {
         if (alerts[j].fileName.length() == 0) alerts[j].enabled = false;
     }
@@ -820,9 +861,44 @@ void MaghribManager::saveToNVS() {
     }
     String json;
     serializeJson(doc, json);
+
+    // 1. Atomic LittleFS mirror (no 1984-byte limit even with 7 long Arabic filenames)
+    LittleFS.begin(true);
+    File f = LittleFS.open("/maghrib_alerts.tmp", FILE_WRITE);
+    if (f) {
+        size_t w = f.write((const uint8_t*)json.c_str(), json.length());
+        f.flush();
+        f.close();
+        if (w == json.length()) {
+            if (LittleFS.exists("/maghrib_alerts.json")) LittleFS.remove("/maghrib_alerts.json");
+            LittleFS.rename("/maghrib_alerts.tmp", "/maghrib_alerts.json");
+        } else {
+            LittleFS.remove("/maghrib_alerts.tmp");
+        }
+    }
+
+    // 2. Per-day NVS keys ("d0".."d6", ~250 B each) so settings survive even littlefs.bin re-flashes
     Preferences prefs;
     prefs.begin("maghrib", false);
-    prefs.putString("alerts", json);
+    if (prefs.isKey("alerts")) prefs.remove("alerts");
+    for (int i = 0; i < 7; i++) {
+        DynamicJsonDocument ddoc(768);
+        JsonObject obj = ddoc.to<JsonObject>();
+        obj["day"] = i;
+        obj["type"] = alerts[i].type;
+        obj["file"] = alerts[i].fileName;
+        obj["duration"] = alerts[i].durationSec;
+        obj["enabled"] = alerts[i].enabled;
+        obj["volume"] = alerts[i].volume;
+        obj["loop"] = alerts[i].loopDuration;
+        obj["skipAdhan"] = alerts[i].skipAdhan;
+        obj["skipIqama"] = alerts[i].skipIqama;
+        String dayJson;
+        serializeJson(ddoc, dayJson);
+        char key[6];
+        snprintf(key, sizeof(key), "d%d", i);
+        prefs.putString(key, dayJson);
+    }
     prefs.putInt("offsetSec", _offsetSec);
     prefs.putInt("offset", _offsetSec / 60);
     prefs.putBool("skipAdhan", _skipAdhan);

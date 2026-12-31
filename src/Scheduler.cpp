@@ -5,9 +5,38 @@
 #include "EventLogger.h"
 #include "SDManager.h"
 #include <SD.h>
+#include <LittleFS.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
 #include <time.h>
+
+static const char* SCHEDULER_FS_PATH = "/scheduler_alerts.json";
+static const char* SCHEDULER_FS_TMP  = "/scheduler_alerts.tmp";
+
+static bool writeLittleFsAtomic(const char* path, const char* tmpPath, const String& data) {
+    LittleFS.begin(true);
+    File f = LittleFS.open(tmpPath, FILE_WRITE);
+    if (!f) return false;
+    size_t written = f.write((const uint8_t*)data.c_str(), data.length());
+    f.flush();
+    f.close();
+    if (written != data.length()) {
+        LittleFS.remove(tmpPath);
+        return false;
+    }
+    if (LittleFS.exists(path)) LittleFS.remove(path);
+    return LittleFS.rename(tmpPath, path);
+}
+
+static bool readLittleFsString(const char* path, String& out) {
+    LittleFS.begin(true);
+    if (!LittleFS.exists(path)) return false;
+    File f = LittleFS.open(path, FILE_READ);
+    if (!f) return false;
+    out = f.readString();
+    f.close();
+    return out.length() > 0;
+}
 
 Scheduler scheduler;
 
@@ -53,7 +82,7 @@ void Scheduler::addAlert(const ScheduledAlert& alert, int index) {
 
 String Scheduler::getAlertsJson() {
     if (_schedMutex) xSemaphoreTakeRecursive(_schedMutex, portMAX_DELAY);
-    DynamicJsonDocument doc(8192); JsonArray arr = doc.to<JsonArray>();
+    DynamicJsonDocument doc(16384); JsonArray arr = doc.to<JsonArray>();
     for (const auto& a : alerts) {
         JsonObject obj = arr.createNestedObject();
         obj["name"]=a.name; obj["file"]=a.fileName; obj["type"]=a.type; obj["hour"]=a.hour; obj["minute"]=a.minute;
@@ -367,63 +396,151 @@ void Scheduler::checkAndTrigger() {
     if (_schedMutex) xSemaphoreGiveRecursive(_schedMutex);
 }
 
+static void fillAlertJson(JsonObject& obj, const ScheduledAlert& a) {
+    obj["name"] = a.name; obj["file"] = a.fileName; obj["type"] = a.type;
+    obj["hour"] = a.hour; obj["minute"] = a.minute;
+    obj["dayOfWeek"] = a.dayOfWeek; obj["dayOfMonth"] = a.dayOfMonth;
+    obj["specificDate"] = a.specificDate; obj["duration"] = a.durationSec;
+    obj["enabled"] = a.enabled; obj["volume"] = a.volume; obj["loop"] = a.loopDuration;
+    obj["isPrayerRelative"] = a.isPrayerRelative; obj["prayerIndex"] = a.prayerIndex;
+    obj["offsetSeconds"] = a.offsetSeconds; obj["validFrom"] = a.validFrom; obj["validTo"] = a.validTo;
+    obj["eidOnly"] = a.eidOnly; obj["bothModes"] = a.bothModes;
+    obj["repeatInterval"] = a.repeatInterval; obj["endHour"] = a.endHour; obj["endMinute"] = a.endMinute;
+    obj["gpioActive"] = a.gpioActive; obj["gpioPin"] = a.gpioPin;
+    obj["gpioMode"] = a.gpioMode; obj["gpioDurationMode"] = a.gpioDurationMode;
+    obj["gpioDurationSec"] = a.gpioDurationSec;
+    obj["important"] = a.important; obj["skipAdhan"] = a.skipAdhan; obj["skipIqama"] = a.skipIqama;
+}
+
+static ScheduledAlert parseAlertJson(JsonObject obj) {
+    ScheduledAlert a;
+    a.name = obj["name"] | ""; a.fileName = obj["file"] | ""; a.type = obj["type"] | "daily";
+    a.hour = obj["hour"] | 0; a.minute = obj["minute"] | 0;
+    a.dayOfWeek = obj["dayOfWeek"] | -1; a.dayOfMonth = obj["dayOfMonth"] | -1;
+    a.specificDate = obj["specificDate"] | ""; a.durationSec = obj["duration"] | 0;
+    a.enabled = obj["enabled"] | true; a.volume = obj["volume"] | 20; a.loopDuration = obj["loop"] | 0;
+    a.isPrayerRelative = obj["isPrayerRelative"] | false; a.prayerIndex = obj["prayerIndex"] | 0;
+    a.offsetSeconds = obj["offsetSeconds"] | 0;
+    a.validFrom = obj["validFrom"] | ""; a.validTo = obj["validTo"] | "";
+    a.eidOnly = obj["eidOnly"] | false; a.bothModes = obj["bothModes"] | false;
+    a.repeatInterval = obj["repeatInterval"] | 0;
+    a.endHour = obj["endHour"] | -1; a.endMinute = obj["endMinute"] | -1;
+    a.gpioActive = obj["gpioActive"] | false; a.gpioPin = obj["gpioPin"] | 0;
+    a.gpioMode = obj["gpioMode"] | "continuous";
+    a.gpioDurationMode = obj["gpioDurationMode"] | "audio_duration";
+    a.gpioDurationSec = obj["gpioDurationSec"] | 5;
+    a.important = obj["important"] | true;
+    a.skipAdhan = obj["skipAdhan"] | false; a.skipIqama = obj["skipIqama"] | false;
+    a.lastTriggered = 0;
+    return a;
+}
+
 void Scheduler::loadFromNVS() {
-    Preferences prefs; prefs.begin("scheduler",true); String json=prefs.getString("alerts","[]"); prefs.end();
-    DynamicJsonDocument doc(8192);
-    if(!deserializeJson(doc,json)) {
-        JsonArray arr=doc.as<JsonArray>();
-        for(JsonObject obj:arr){
-            ScheduledAlert a;
-            a.name=obj["name"].as<String>(); a.fileName=obj["file"].as<String>(); a.type=obj["type"].as<String>();
-            a.hour=obj["hour"]; a.minute=obj["minute"]; a.dayOfWeek=obj["dayOfWeek"]| -1; a.dayOfMonth=obj["dayOfMonth"]| -1;
-            a.specificDate=obj["specificDate"].as<String>(); a.durationSec=obj["duration"]|0; a.enabled=obj["enabled"]|true;
-            a.volume=obj["volume"]|20; a.loopDuration=obj["loop"]|0;
-            a.isPrayerRelative=obj["isPrayerRelative"]|false; a.prayerIndex=obj["prayerIndex"]|0; a.offsetSeconds=obj["offsetSeconds"]|0;
-            a.validFrom=obj["validFrom"]|""; a.validTo=obj["validTo"]|"";
-            a.eidOnly=obj["eidOnly"]|false;
-            a.bothModes=obj["bothModes"]|false;
-            a.repeatInterval=obj["repeatInterval"]|0;
-            a.endHour=obj["endHour"]|-1;
-            a.endMinute=obj["endMinute"]|-1;
-            a.gpioActive=obj["gpioActive"]|false;
-            a.gpioPin=obj["gpioPin"]|0;
-            a.gpioMode=obj["gpioMode"]|"continuous";
-            a.gpioDurationMode=obj["gpioDurationMode"]|"audio_duration";
-            a.gpioDurationSec=obj["gpioDurationSec"]|5;
-            a.important=obj["important"]|true;
-            a.skipAdhan=obj["skipAdhan"]|false;
-            a.skipIqama=obj["skipIqama"]|false;
-            a.lastTriggered = 0;
-            alerts.push_back(a);
+    alerts.clear();
+    bool loadedFromFs = false;
+
+    // 1. Primary: LittleFS atomic JSON file (unlimited alert capacity — never hits 1984-byte NVS string limit!)
+    String fsJson;
+    if (readLittleFsString(SCHEDULER_FS_PATH, fsJson) || readLittleFsString(SCHEDULER_FS_TMP, fsJson)) {
+        DynamicJsonDocument doc(16384);
+        if (!deserializeJson(doc, fsJson) && doc.is<JsonArray>()) {
+            for (JsonObject obj : doc.as<JsonArray>()) {
+                alerts.push_back(parseAlertJson(obj));
+            }
+            loadedFromFs = true;
+            Serial.printf("[Scheduler] Loaded %u alerts from LittleFS (%u B)\n", (unsigned)alerts.size(), (unsigned)fsJson.length());
+        }
+    }
+
+    // 2. Fallback / Migration: Per-item NVS keys ("cnt" + "a0".."aN") or legacy single "alerts" key
+    //    Ensures alerts survive even a fresh littlefs.bin UI re-flash or first upgrade from old firmware!
+    if (!loadedFromFs) {
+        Preferences prefs;
+        if (prefs.begin("scheduler", true)) {
+            if (prefs.isKey("cnt")) {
+                uint16_t cnt = prefs.getUShort("cnt", 0);
+                for (uint16_t i = 0; i < cnt && i < 64; i++) {
+                    char key[8];
+                    snprintf(key, sizeof(key), "a%u", (unsigned)i);
+                    String itemJson = prefs.getString(key, "");
+                    if (itemJson.length() > 2) {
+                        DynamicJsonDocument idoc(1024);
+                        if (!deserializeJson(idoc, itemJson) && idoc.is<JsonObject>()) {
+                            alerts.push_back(parseAlertJson(idoc.as<JsonObject>()));
+                        }
+                    }
+                }
+                Serial.printf("[Scheduler] Loaded %u alerts from per-item NVS\n", (unsigned)alerts.size());
+            } else {
+                String legacyJson = prefs.getString("alerts", "[]");
+                DynamicJsonDocument doc(8192);
+                if (!deserializeJson(doc, legacyJson) && doc.is<JsonArray>()) {
+                    for (JsonObject obj : doc.as<JsonArray>()) {
+                        alerts.push_back(parseAlertJson(obj));
+                    }
+                    Serial.printf("[Scheduler] Migrated %u legacy alerts from NVS\n", (unsigned)alerts.size());
+                }
+            }
+            prefs.end();
+        }
+        if (!alerts.empty()) {
+            saveToNVS();
         }
     }
 }
 
 void Scheduler::saveToNVS() {
-    DynamicJsonDocument doc(8192); JsonArray arr=doc.to<JsonArray>();
-    for(const auto& a:alerts){
-        JsonObject obj=arr.createNestedObject();
-        obj["name"]=a.name; obj["file"]=a.fileName; obj["type"]=a.type; obj["hour"]=a.hour; obj["minute"]=a.minute;
-        obj["dayOfWeek"]=a.dayOfWeek; obj["dayOfMonth"]=a.dayOfMonth; obj["specificDate"]=a.specificDate;
-        obj["duration"]=a.durationSec; obj["enabled"]=a.enabled; obj["volume"]=a.volume; obj["loop"]=a.loopDuration;
-        obj["isPrayerRelative"]=a.isPrayerRelative; obj["prayerIndex"]=a.prayerIndex; obj["offsetSeconds"]=a.offsetSeconds;
-        obj["validFrom"]=a.validFrom; obj["validTo"]=a.validTo;
-        obj["eidOnly"]=a.eidOnly;
-        obj["bothModes"]=a.bothModes;
-        obj["repeatInterval"]=a.repeatInterval;
-        obj["endHour"]=a.endHour;
-        obj["endMinute"]=a.endMinute;
-        obj["gpioActive"]=a.gpioActive;
-        obj["gpioPin"]=a.gpioPin;
-        obj["gpioMode"]=a.gpioMode;
-        obj["gpioDurationMode"]=a.gpioDurationMode;
-        obj["gpioDurationSec"]=a.gpioDurationSec;
-        obj["important"]=a.important;
-        obj["skipAdhan"]=a.skipAdhan;
-        obj["skipIqama"]=a.skipIqama;
+    // 1. Atomic write to LittleFS (primary unlimited store)
+    DynamicJsonDocument doc(16384);
+    JsonArray arr = doc.to<JsonArray>();
+    for (const auto& a : alerts) {
+        JsonObject obj = arr.createNestedObject();
+        fillAlertJson(obj, a);
     }
-    String json; serializeJson(doc,json);
-    Preferences prefs; prefs.begin("scheduler",false); prefs.putString("alerts",json); prefs.end();
+    String json;
+    serializeJson(doc, json);
+    bool fsOk = writeLittleFsAtomic(SCHEDULER_FS_PATH, SCHEDULER_FS_TMP, json);
+
+    // 2. Per-item NVS mirror ("cnt" + "a0".."aN") so each value is ~450 B (well under 1984 B NVS page cap!)
+    //    and survives even a full littlefs.bin UI re-flash!
+    Preferences prefs;
+    size_t nvsSaved = 0;
+    if (prefs.begin("scheduler", false)) {
+        if (prefs.isKey("alerts")) {
+            prefs.remove("alerts"); // Free wasted 4KB NVS page from old single-string format
+        }
+        uint16_t prevCnt = prefs.getUShort("cnt", 0);
+        for (size_t i = 0; i < alerts.size() && i < 64; i++) {
+            DynamicJsonDocument idoc(1024);
+            JsonObject obj = idoc.to<JsonObject>();
+            fillAlertJson(obj, alerts[i]);
+            String itemJson;
+            serializeJson(idoc, itemJson);
+            char key[8];
+            snprintf(key, sizeof(key), "a%u", (unsigned)i);
+            if (prefs.putString(key, itemJson) > 0) {
+                nvsSaved++;
+            } else {
+                break; // NVS partition full; LittleFS already holds full list!
+            }
+        }
+        prefs.putUShort("cnt", (uint16_t)nvsSaved);
+        for (uint16_t i = (uint16_t)nvsSaved; i < prevCnt && i < 64; i++) {
+            char key[8];
+            snprintf(key, sizeof(key), "a%u", (unsigned)i);
+            prefs.remove(key);
+        }
+        prefs.end();
+    }
+
+    if (fsOk || nvsSaved == alerts.size()) {
+        LOG_SCH("SCHEDULER", "Saved %u alerts (LittleFS=%s %uB, NVS=%u/%u)",
+                (unsigned)alerts.size(), fsOk ? "OK" : "FAIL", (unsigned)json.length(),
+                (unsigned)nvsSaved, (unsigned)alerts.size());
+    } else {
+        LOG_E("SCHEDULER", "Failed to persist alerts! count=%u fsOk=%d nvsSaved=%u",
+              (unsigned)alerts.size(), (int)fsOk, (unsigned)nvsSaved);
+    }
 }
 
 bool Scheduler::shouldSkipAdhan(int prayerIndex) {

@@ -2,7 +2,33 @@
 #include "SystemTask.h"          // for sendPlayCommand
 #include "EventLogger.h"
 #include <ArduinoJson.h>
+#include <LittleFS.h>
 #include <Preferences.h>
+
+static bool gpioWriteFsAtomic(const char* path, const char* tmpPath, const String& data) {
+    LittleFS.begin(true);
+    File f = LittleFS.open(tmpPath, FILE_WRITE);
+    if (!f) return false;
+    size_t w = f.write((const uint8_t*)data.c_str(), data.length());
+    f.flush();
+    f.close();
+    if (w != data.length()) {
+        LittleFS.remove(tmpPath);
+        return false;
+    }
+    if (LittleFS.exists(path)) LittleFS.remove(path);
+    return LittleFS.rename(tmpPath, path);
+}
+
+static bool gpioReadFs(const char* path, String& out) {
+    LittleFS.begin(true);
+    if (!LittleFS.exists(path)) return false;
+    File f = LittleFS.open(path, FILE_READ);
+    if (!f) return false;
+    out = f.readString();
+    f.close();
+    return out.length() > 0;
+}
 #include <vector>
 #include <algorithm>
 #include <math.h>
@@ -309,17 +335,25 @@ static void saveGPIOMappings() {
     }
     String json;
     serializeJson(doc, json);
+    gpioWriteFsAtomic("/gpio_mappings.json", "/gpio_mappings.tmp", json);
     Preferences prefs;
     prefs.begin("gpio", false);
-    prefs.putString("mappings", json);
+    if (json.length() <= 1600) {
+        prefs.putString("mappings", json);
+    } else if (prefs.isKey("mappings")) {
+        prefs.remove("mappings");
+    }
     prefs.end();
 }
 
 static void loadGPIOMappings() {
-    Preferences prefs;
-    prefs.begin("gpio", true);
-    String json = prefs.getString("mappings", "{}");
-    prefs.end();
+    String json;
+    if (!gpioReadFs("/gpio_mappings.json", json)) {
+        Preferences prefs;
+        prefs.begin("gpio", true);
+        json = prefs.getString("mappings", "{}");
+        prefs.end();
+    }
 
     DynamicJsonDocument doc(6144);
     DeserializationError err = deserializeJson(doc, json);
@@ -804,10 +838,13 @@ void checkGpioSchedules() {
 
 void loadGpioSchedules() {
     lockGpio();
-    Preferences prefs;
-    prefs.begin("gpio_sched", true);
-    String json = prefs.getString("schedules", "[]");
-    prefs.end();
+    String json;
+    if (!gpioReadFs("/gpio_schedules.json", json)) {
+        Preferences prefs;
+        prefs.begin("gpio_sched", true);
+        json = prefs.getString("schedules", "[]");
+        prefs.end();
+    }
 
     DynamicJsonDocument doc(6144);
     DeserializationError err = deserializeJson(doc, json);
@@ -871,9 +908,14 @@ void saveGpioSchedules() {
     }
     String json;
     serializeJson(doc, json);
+    gpioWriteFsAtomic("/gpio_schedules.json", "/gpio_schedules.tmp", json);
     Preferences prefs;
     prefs.begin("gpio_sched", false);
-    prefs.putString("schedules", json);
+    if (json.length() <= 1600) {
+        prefs.putString("schedules", json);
+    } else if (prefs.isKey("schedules")) {
+        prefs.remove("schedules");
+    }
     prefs.end();
 }
 

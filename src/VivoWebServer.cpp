@@ -3000,6 +3000,10 @@ void startWebServer() {
             prefs.begin("adhan_files", false); prefs.clear(); prefs.end();
             prefs.begin("eid", false); prefs.clear(); prefs.end();
             prefs.begin("maghrib", false); prefs.clear(); prefs.end();
+            LittleFS.remove("/scheduler_alerts.json");
+            LittleFS.remove("/maghrib_alerts.json");
+            LittleFS.remove("/gpio_mappings.json");
+            LittleFS.remove("/gpio_schedules.json");
             ESP.restart();
         }, "reset_task", 3072, NULL, 1, NULL);
     });
