@@ -186,7 +186,7 @@ static bool validateSessionToken(const String& token, bool refreshActivity) {
             matched = true;
         }
     }
-    if (expiredAny) {
+    if (expiredAny && audioManager.getState() == AUDIO_IDLE) {
         saveSessionsToNVSUnlocked();
     }
     if (sessionMutex) xSemaphoreGive(sessionMutex);
@@ -786,6 +786,13 @@ static void calendarDownloadTask(void *pvParameters) {
     vTaskDelete(NULL);
 }
 
+
+String getCachedFileListJson() {
+    if (cachedFileListJson.length() > 0) {
+        return cachedFileListJson;
+    }
+    return "";
+}
 
 void handleFileList(AsyncWebServerRequest *request) {
     bool forceRefresh = request->hasParam("force") && (request->getParam("force")->value() == "1" || request->getParam("force")->value() == "true");

@@ -36,7 +36,7 @@ void setup() {
     );
 
     xTaskCreatePinnedToCore(
-        audioTask, "AudioTask", 14336, NULL, 8, NULL, 1
+        audioTask, "AudioTask", 14336, NULL, 12, NULL, 1
     );
 }
 

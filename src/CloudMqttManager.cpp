@@ -7,6 +7,7 @@
 #include "PresenceManager.h"
 #include "EidMode.h"
 #include "Scheduler.h"
+#include "MaghribManager.h"
 #include "SDManager.h"
 #include "EventLogger.h"
 #include "PrayerTimesEngine.h"
@@ -634,6 +635,43 @@ String CloudMqttManager::buildRadiosJson() {
     return content.length() > 0 ? content : "[]";
 }
 
+static String cloudUrlDecode(const String& str) {
+    String ret;
+    ret.reserve(str.length());
+    char temp[3];
+    for (size_t i = 0; i < str.length(); i++) {
+        char c = str[i];
+        if (c == '%' && i + 2 < str.length()) {
+            temp[0] = str[i + 1];
+            temp[1] = str[i + 2];
+            temp[2] = '\0';
+            ret += (char)strtol(temp, NULL, 16);
+            i += 2;
+        } else if (c == '+') {
+            ret += ' ';
+        } else {
+            ret += c;
+        }
+    }
+    return ret;
+}
+
+static String extractFormParam(const String& queryOrBody, const char* key, const String& fallback = "") {
+    if (queryOrBody.length() == 0) return fallback;
+    String search = String(key) + "=";
+    int pos = 0;
+    while (pos < (int)queryOrBody.length()) {
+        int amp = queryOrBody.indexOf('&', pos);
+        String pair = (amp < 0) ? queryOrBody.substring(pos) : queryOrBody.substring(pos, amp);
+        if (pair.startsWith(search)) {
+            return cloudUrlDecode(pair.substring(search.length()));
+        }
+        if (amp < 0) break;
+        pos = amp + 1;
+    }
+    return fallback;
+}
+
 void CloudMqttManager::handleHttpProxy(
     const String& reqId,
     const String& methodIn,
@@ -794,6 +832,152 @@ void CloudMqttManager::handleHttpProxy(
         } else if (basePath == "/api/scheduler/list") {
             respBody = scheduler.getAlertsJson();
             httpCode = 200;
+            handledDirectly = true;
+        } else if (basePath == "/api/audio/track_info") {
+            // Polled every 2 seconds during playback — MUST stay zero-socket so audio & relays never stutter!
+            DynamicJsonDocument tdoc(384);
+            tdoc["duration"] = audioManager.getAudioFileDuration();
+            tdoc["position"] = audioManager.getAudioCurrentTime();
+            tdoc["state"] = (int)audioManager.getState();
+            tdoc["adhan"] = audioManager.isAdhanPlaying();
+            tdoc["file"] = audioManager.getCurrentFile();
+            serializeJson(tdoc, respBody);
+            httpCode = 200;
+            handledDirectly = true;
+        } else if (basePath == "/api/gpio/mappings") {
+            respBody = getGpioMappingsJson();
+            httpCode = 200;
+            handledDirectly = true;
+        } else if (basePath == "/api/gpio/schedule/list") {
+            respBody = getGpioSchedulesJson();
+            httpCode = 200;
+            handledDirectly = true;
+        } else if (basePath == "/api/maghrib/list") {
+            respBody = maghribManager.getAlertsJson();
+            httpCode = 200;
+            handledDirectly = true;
+        } else if (basePath == "/api/files/list") {
+            bool forceRefresh = (queryStr.indexOf("force=1") >= 0 || queryStr.indexOf("force=true") >= 0);
+            String cached = getCachedFileListJson();
+            if ((!forceRefresh && cached.length() > 0) || (audioManager.getState() != AUDIO_IDLE && cached.length() > 0)) {
+                respBody = cached;
+                httpCode = 200;
+                handledDirectly = true;
+            }
+        }
+    } else if (method == "POST") {
+        // Zero-socket direct in-memory handlers for playback & relay control over Cloud MQTT!
+        // Eliminates loopback HTTP TCP blocking on Core 0 while audio/relays are active.
+        int qPos = path.indexOf('?');
+        String basePath = (qPos >= 0) ? path.substring(0, qPos) : path;
+        String queryStr = (qPos >= 0) ? path.substring(qPos + 1) : "";
+        String formParams;
+        if (sendPtr != nullptr && sendLen > 0) {
+            formParams.reserve(sendLen + 1);
+            formParams.concat((const char*)sendPtr, sendLen);
+        } else {
+            formParams = bodyIn;
+        }
+        auto getParam = [&](const char* k, const String& fb = "") -> String {
+            String v = extractFormParam(formParams, k, "\x01");
+            if (v != "\x01") return v;
+            return extractFormParam(queryStr, k, fb);
+        };
+
+        if (basePath == "/api/audio/stop") {
+            if (audioManager.isAdhanPlaying()) {
+                respBody = "{\"ok\":false,\"error\":\"adhan_playing\"}";
+                httpCode = 400;
+            } else {
+                AudioMessage msg = {CMD_STOP, 0, 0, 0, 0, 0, 0};
+                xQueueSend(audioQueue, &msg, 0);
+                respBody = "{\"ok\":true}";
+                httpCode = 200;
+            }
+            handledDirectly = true;
+        } else if (basePath == "/api/audio/pause") {
+            if (audioManager.isAdhanPlaying()) {
+                respBody = "{\"ok\":false,\"error\":\"adhan_playing\"}";
+                httpCode = 400;
+            } else {
+                AudioMessage msg = {CMD_PAUSE, 0, 0, 0, 0, 0, 0};
+                xQueueSend(audioQueue, &msg, 0);
+                respBody = "{\"ok\":true}";
+                httpCode = 200;
+            }
+            handledDirectly = true;
+        } else if (basePath == "/api/audio/resume") {
+            AudioMessage msg = {CMD_RESUME, 0, 0, 0, 0, 0, 0};
+            xQueueSend(audioQueue, &msg, 0);
+            respBody = "{\"ok\":true}";
+            httpCode = 200;
+            handledDirectly = true;
+        } else if (basePath == "/api/audio/volume") {
+            if (audioManager.isAdhanPlaying()) {
+                respBody = "{\"ok\":false,\"error\":\"adhan_playing\"}";
+                httpCode = 400;
+            } else {
+                int vol = getParam("volume", "15").toInt();
+                if (vol < 0) vol = 0;
+                if (vol > 30) vol = 30;
+                AudioMessage msg = {CMD_SET_VOLUME, vol, 0, 0, 0, 0, 0};
+                xQueueSend(audioQueue, &msg, 0);
+                respBody = "{\"ok\":true}";
+                httpCode = 200;
+            }
+            handledDirectly = true;
+        } else if (basePath == "/api/audio/seek") {
+            int seconds = getParam("seconds", "0").toInt();
+            if (seconds < 0) seconds = 0;
+            AudioMessage msg = {CMD_SEEK, seconds, 0, 0, 0, 0, 0};
+            xQueueSend(audioQueue, &msg, 0);
+            respBody = "{\"ok\":true}";
+            httpCode = 200;
+            handledDirectly = true;
+        } else if (basePath == "/api/audio/play") {
+            if (audioManager.isAdhanPlaying()) {
+                respBody = "{\"ok\":false,\"error\":\"adhan_playing\"}";
+                httpCode = 400;
+            } else {
+                String file = getParam("file", "");
+                file.trim();
+                if (file.length() == 0) {
+                    respBody = "{\"ok\":false,\"error\":\"missing file\"}";
+                    httpCode = 400;
+                } else {
+                    String name = getParam("name", "");
+                    bool isUrl = file.startsWith("http://") || file.startsWith("https://");
+                    audioManager.setAudioDescription((isUrl ? "بث مباشر: " : "تشغيل يدوي: ") + (name.length() > 0 ? name : file));
+                    uint32_t loopDur = (uint32_t)getParam("loopDuration", "0").toInt();
+                    int prio = getParam("priority", "0").toInt();
+                    uint8_t vol = (uint8_t)getParam("volume", "0").toInt();
+                    sendPlayCommand(file.c_str(), prio, 0, vol, loopDur);
+                    respBody = "{\"ok\":true}";
+                    httpCode = 200;
+                }
+            }
+            handledDirectly = true;
+        } else if (basePath == "/api/gpio/toggle") {
+            uint8_t pin = (uint8_t)getParam("pin", "0").toInt();
+            String mode = getParam("mode", "");
+            int dur = getParam("duration", "0").toInt();
+            String stateParam = getParam("state", "");
+            bool newState = false;
+            bool ok = false;
+            if (stateParam.length() > 0) {
+                stateParam.toLowerCase();
+                newState = (stateParam == "1" || stateParam == "true" || stateParam == "on");
+                ok = setGpioOutputPin(pin, newState, mode.length() > 0 ? mode : "continuous", dur);
+            } else {
+                ok = toggleGpioOutputPin(pin, &newState, mode, dur);
+            }
+            if (ok) {
+                respBody = String("{\"ok\":true,\"pin\":") + String(pin) + ",\"state\":" + (newState ? "true" : "false") + "}";
+                httpCode = 200;
+            } else {
+                respBody = "{\"ok\":false,\"error\":\"invalid_pin\"}";
+                httpCode = 400;
+            }
             handledDirectly = true;
         }
     }

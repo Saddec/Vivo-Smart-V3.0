@@ -182,7 +182,10 @@ static void applyOutputPatternFrame(ActiveAlertOutput& item, unsigned long nowMs
     const String& m = item.mode;
 
     if (m == "continuous" || m == "pulse") {
-        setGpioPinHardwareLevel(item.pin, true);
+        if (!item.currentFlashState) {
+            item.currentFlashState = true;
+            setGpioPinHardwareLevel(item.pin, true);
+        }
     } else if (m == "flasher") {
         bool on = ((elapsed % 1000UL) < 500UL);
         if (on != item.currentFlashState) {

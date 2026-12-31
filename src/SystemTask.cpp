@@ -579,6 +579,8 @@ bool isSystemTimeValid() {
 }
 
 void saveTimeBackupToNVS() {
+    // Defer Flash NVS writes while audio is playing (SPI Flash erase halts Core 1 cache -> audio stutter!)
+    if (audioManager.getState() != AUDIO_IDLE) return;
     time_t now = time(nullptr);
     if (now >= 1704067200) { // >= 2024
         Preferences prefs;
@@ -1247,6 +1249,17 @@ void playStartupAlert() {
     }
 }
 
+// Dedicated 40Hz real-time task for GPIO inputs, relay cutoff timers & relay PWM/flash patterns.
+// Runs at Priority 4 on Core 0 so Cloud MQTT, Presence, NTP, or WebServer NEVER make relays stutter!
+static void gpioRealtimeTask(void *pvParameters) {
+    (void)pvParameters;
+    for (;;) {
+        checkGPIOInputs();
+        checkOutputTimers();
+        vTaskDelay(pdMS_TO_TICKS(25));
+    }
+}
+
 void systemTask(void *pvParameters) {
     recordBootDiagInNVS();
     EventLogger::getInstance().begin();
@@ -1285,6 +1298,7 @@ void systemTask(void *pvParameters) {
     cloudMqttManager.begin();
     initGPIO();
     loadGpioSchedules();
+    xTaskCreatePinnedToCore(gpioRealtimeTask, "GpioRT", 3072, NULL, 4, NULL, 0);
     initPresenceManager();
 
     systemReadyAtMs = millis();
@@ -1367,8 +1381,6 @@ void systemTask(void *pvParameters) {
         }
         for (int step = 0; step < 33; ++step) {
             feedSystemWatchdog();
-            checkGPIOInputs();
-            checkOutputTimers();
             if (setupApActive) {
                 dnsServer.processNextRequest();
             }

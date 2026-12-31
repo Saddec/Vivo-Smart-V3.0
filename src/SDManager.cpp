@@ -1,5 +1,6 @@
 #include "SDManager.h"
 #include "SystemTask.h"
+#include "AudioTask.h"
 #include <SD.h>
 #include <SPI.h>
 
@@ -24,6 +25,7 @@ static const SDPinSet activePins = {SD_CS_PIN, SD_SCK_PIN, SD_MISO_PIN, SD_MOSI_
 static bool sdInitialized = false;
 static unsigned long lastSdAttempt = 0;
 static String lastSdError = "not_started";
+static uint8_t cachedCardType = CARD_NONE;
 static uint32_t cachedTotalMB = 0;
 static uint32_t cachedUsedMB = 0;
 static unsigned long lastSpaceCalcMs = 0;
@@ -89,7 +91,8 @@ static bool mountSD(const SDPinSet& pins, uint32_t frequency) {
         return false;
     }
 
-    if (SD.cardType() == CARD_NONE) {
+    uint8_t cType = SD.cardType();
+    if (cType == CARD_NONE) {
         lastSdError = String(pins.name) + "_card_none";
         SD.end();
         SPI.end();
@@ -97,7 +100,8 @@ static bool mountSD(const SDPinSet& pins, uint32_t frequency) {
         return false;
     }
 
-    if (SD.cardSize() == 0) {
+    uint64_t cSize = SD.cardSize();
+    if (cSize == 0) {
         lastSdError = String(pins.name) + "_card_size_zero";
         SD.end();
         SPI.end();
@@ -105,6 +109,8 @@ static bool mountSD(const SDPinSet& pins, uint32_t frequency) {
         return false;
     }
 
+    cachedCardType = cType;
+    cachedTotalMB = (uint32_t)(cSize / (1024ULL * 1024ULL));
     lastSdError = "OK";
     return true;
 }
@@ -118,6 +124,7 @@ bool initSDCard(bool force) {
     lockSD();
     lastSdAttempt = nowMs;
     sdInitialized = false;
+    cachedCardType = CARD_NONE;
     cachedTotalMB = 0;
     cachedUsedMB = 0;
     lastSpaceCalcMs = 0;
@@ -171,29 +178,26 @@ bool shouldRetrySDCard() {
 
 const char* getSDCardTypeName() {
     if (!sdInitialized) return "NONE";
-    lockSD();
-    uint8_t cardType = SD.cardType();
-    unlockSD();
-    if (cardType == CARD_MMC) return "MMC";
-    if (cardType == CARD_SD) return "SDSC";
-    if (cardType == CARD_SDHC) return "SDHC";
+    if (cachedCardType == CARD_MMC) return "MMC";
+    if (cachedCardType == CARD_SD) return "SDSC";
+    if (cachedCardType == CARD_SDHC) return "SDHC";
     return "UNKNOWN";
 }
 
 uint32_t getSDTotalMB() {
     if (!sdInitialized) return 0;
-    if (cachedTotalMB == 0) {
-        lockSD();
-        cachedTotalMB = (uint32_t)(SD.cardSize() / (1024ULL * 1024ULL));
-        unlockSD();
-    }
     return cachedTotalMB;
 }
 
 uint32_t getSDUsedMB() {
     if (!sdInitialized) return 0;
+    // CRITICAL FOR ZERO-STUTTER AUDIO: SD.usedBytes() scans the FAT32 table over SPI for 500-2500ms!
+    // NEVER touch SD SPI while AudioTask is streaming from SD — always return cached value during playback.
+    if (audioManager.getState() != AUDIO_IDLE) {
+        return cachedUsedMB;
+    }
     unsigned long now = millis();
-    if (lastSpaceCalcMs == 0 || (now - lastSpaceCalcMs >= 60000)) {
+    if (lastSpaceCalcMs == 0 || (now - lastSpaceCalcMs >= 300000UL)) {
         if (tryLockSD(150)) {
             cachedUsedMB = (uint32_t)(SD.usedBytes() / (1024ULL * 1024ULL));
             unlockSD();
